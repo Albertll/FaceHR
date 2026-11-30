@@ -9,8 +9,8 @@ Prototyp aplikacji mierzącej tętno kamerą — bez dotykania czujnika. Wersja 
 | Tryb | Gdzie | Jak działa | Stan |
 |---|---|---|---|
 | Twarz | Windows, Android | Średni kolor skóry twarzy → algorytm POS → pik widma | Sprawdzony na kilku nagraniach jednej osoby; odczyt zgodny z opaską |
-| Palec | Android | Jasność obrazu przy palcu na tylnym aparacie, z latarką lub bez | Nowy; pierwsze zapisy były słabe, dodana blokada ekspozycji — do potwierdzenia |
-| Dźwięk | Android | Tony serca z mikrofonu przyłożonego do klatki piersiowej lub szyi | Eksperymentalny; w pierwszym zapisie pokazywał poprawne tętno przez większość czasu |
+| Palec | Android | Jasność obrazu przy palcu na tylnym aparacie, z latarką lub bez | Po dodaniu blokady ekspozycji stabilny odczyt przez ok. 80% czasu w jednym dłuższym zapisie |
+| Dźwięk | Android | Tony serca z mikrofonu przyłożonego do klatki piersiowej lub szyi | Eksperymentalny; przy klatce piersiowej działa, przy szyi słabo. Tętno powyżej 120/min wymaga przełącznika „Po wysiłku” |
 | Oddech | Windows, Android (tryb Twarz) | Połączenie pięciu sygnałów: odcień skóry, siła i częstotliwość pulsu, ruch twarzy | Eksperymentalny: dobry przy 6–10 oddechach/min, zawodny przy ok. 15/min |
 
 ## Struktura
@@ -76,11 +76,13 @@ Na Windows trafiają do folderu `logs` obok pliku rozwiązania (pominiętego w r
 
 ## Jak liczone jest tętno z twarzy
 
-1. Wykrycie twarzy i wybór obszaru czoła i policzków; piksele niebędące skórą odrzucane progami w YCrCb.
+1. Wykrycie twarzy i wybór obszaru czoła i policzków; piksele niebędące skórą odrzucane zakresem w YCrCb, który dopasowuje się do odcienia skóry w bieżącym świetle (`SkinTone`).
 2. Średni kolor R, G, B z każdej klatki, przepróbkowany do 30 Hz.
 3. Algorytm POS (Wang i in., 2017) na odcinkach 1,6 s, z wyrównaniem siły odcinków, żeby krótki ruch nie zagłuszał całego okna.
 4. Filtr pasmowy 0,7–3 Hz i widmo z okna 12 s; tętno to częstotliwość najsilniejszego piku.
 5. Odczyt jest przyjmowany, gdy pik jest wyraźny (próg SNR zależny od długości okna) albo gdy jest nieco słabszy, ale zgodny z już pokazywanym tętnem. Pokazywana wartość to mediana z pięciu przyjętych odczytów.
+
+Aplikacja na Windows pokazuje też panel diagnostyki: SNR i próg, rozrzut ostatnich odczytów, zmianę tętna w ostatnich 12 s, zgodność stref twarzy, powtarzalność przebiegu, pokrycie skórą i ruch twarzy. Te parametry nie wpływają na wynik.
 
 ## Ograniczenia
 

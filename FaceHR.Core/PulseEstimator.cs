@@ -55,6 +55,9 @@ public sealed class PulseEstimatorOptions
 /// <param name="Waveform">Przefiltrowany, znormalizowany przebieg pulsu.</param>
 /// <param name="WindowSeconds">Faktyczna długość przeanalizowanego okna.</param>
 /// <param name="ThresholdDb">Próg SNR, z którym porównano wynik (zależy od długości okna).</param>
+/// <param name="Autocorrelation">
+/// Na ile przebieg powtarza się z okresem znalezionego tętna (−1..1); wartość pomocnicza do diagnostyki.
+/// </param>
 public sealed record PulseResult(
     double Bpm,
     double SnrDb,
@@ -63,7 +66,8 @@ public sealed record PulseResult(
     double SampleRate,
     double[] Waveform,
     double WindowSeconds,
-    double ThresholdDb);
+    double ThresholdDb,
+    double Autocorrelation = double.NaN);
 
 /// <summary>
 /// Wyznacza tętno ze średnich wartości RGB skóry: przepróbkowanie do stałej
@@ -90,6 +94,9 @@ public sealed class PulseEstimator
         _samples.Count < 2 ? 0 : _samples[^1].Time - _samples[0].Time;
 
     public PulseEstimatorOptions Options => _options;
+
+    /// <summary>Czas ostatniej dodanej próbki albo minus nieskończoność, gdy bufor jest pusty.</summary>
+    public double LastSampleTime => _samples.Count == 0 ? double.NegativeInfinity : _samples[^1].Time;
 
     public void Reset() => _samples.Clear();
 
@@ -190,7 +197,25 @@ public sealed class PulseEstimator
             fs,
             pulse,
             span,
-            threshold);
+            threshold,
+            PeriodAutocorrelation(pulse, fs / peakHz));
+    }
+
+    /// <summary>Autokorelacja znormalizowanego przebiegu przy okresie tętna (najlepsza z ±2 próbek).</summary>
+    private static double PeriodAutocorrelation(double[] pulse, double periodSamples)
+    {
+        int n = pulse.Length;
+        int center = (int)Math.Round(periodSamples);
+        double best = double.NaN;
+        for (int lag = center - 2; lag <= center + 2; lag++)
+        {
+            if (lag < 2 || lag >= n / 2) continue;
+            double sum = 0;
+            for (int i = lag; i < n; i++) sum += pulse[i] * pulse[i - lag];
+            double value = sum / (n - lag);
+            if (double.IsNaN(best) || value > best) best = value;
+        }
+        return best;
     }
 
     /// <summary>

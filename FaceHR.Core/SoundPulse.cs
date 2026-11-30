@@ -34,6 +34,12 @@ public sealed class SoundPulseEstimator
     /// <summary>Sam szum daje autokorelację rzędu 0,1; wyraźne tony serca zwykle powyżej 0,4.</summary>
     private const double ReliableStrength = 0.3;
 
+    /// <summary>Powyżej tej wartości sprawdzamy, czy nie policzono każdego tonu jako osobnego uderzenia.</summary>
+    private const double HalvingAboveBpm = 120;
+
+    /// <summary>Jak silny (względem najlepszego) musi być rytm o podwójnym okresie, żeby go wybrać.</summary>
+    private const double DoubledPeriodRatio = 0.5;
+
     private readonly int _blockSize;
     private readonly Biquad _highPass;
     private readonly Biquad _lowPass;
@@ -51,6 +57,12 @@ public sealed class SoundPulseEstimator
     }
 
     public double BufferedSeconds => _envelope.Count / EnvelopeRate;
+
+    /// <summary>
+    /// Pomiar po wysiłku: tętno może przekraczać 120/min, więc wyniku nie wolno dzielić przez dwa.
+    /// Wraca wtedy ryzyko pokazania podwójnej wartości przy spokojnym tętnie.
+    /// </summary>
+    public bool AllowHighRates { get; set; }
 
     /// <summary>
     /// Jeśli ustawione, trafia tu każda nowa próbka obwiedni — do zapisu pomiaru na dysk.
@@ -159,6 +171,29 @@ public sealed class SoundPulseEstimator
         }
         if (best < 0) return null;
 
+        // Każde uderzenie serca to dwa tony. Gdy wypadają w zbliżonych odstępach, najsilniejsza
+        // bywa okresowość „co pół uderzenia” i tętno wychodzi podwójne (np. 165 zamiast 82).
+        // W zapisach nie znalazła się cecha, która pewnie odróżnia ten przypadek od prawdziwie
+        // szybkiego tętna, więc stosujemy założenie właściwe dla pomiaru w spoczynku: wynik
+        // powyżej 120/min jest zastępowany rytmem o podwójnym okresie, jeśli taki rytm też widać.
+        // Skutek uboczny: prawdziwe tętno powyżej 120/min będzie w tym trybie pokazane jako połowa.
+        if (!AllowHighRates && 60 / (best / EnvelopeRate) > HalvingAboveBpm)
+        {
+            int from = (int)Math.Floor(1.76 * best), to = Math.Min(maxLag, (int)Math.Ceiling(2.24 * best));
+            int doubled = -1;
+            for (int lag = from; lag <= to; lag++)
+            {
+                bool isPeak = correlation[lag] > correlation[lag - 1] && correlation[lag] >= correlation[lag + 1];
+                if (isPeak && (doubled < 0 || correlation[lag] > correlation[doubled])) doubled = lag;
+            }
+            // Porównanie po zniesieniu naturalnego spadku autokorelacji z opóźnieniem.
+            if (doubled > 0 &&
+                correlation[doubled] / (n - doubled) >= DoubledPeriodRatio * correlation[best] / (n - best))
+            {
+                best = doubled;
+            }
+        }
+
         // Interpolacja paraboliczna wokół piku.
         double a = correlation[best - 1], c = correlation[best + 1], peak = correlation[best];
         double denominator = a - 2 * peak + c;
@@ -256,10 +291,18 @@ public sealed class SoundMeasurement
     private SoundPulseResult? _latest;
     private bool _latestAccepted;
 
-    public SoundMeasurement(int sampleRate)
+    private readonly bool _correctOctaves;
+
+    /// <param name="sampleRate">Częstotliwość próbkowania dźwięku wejściowego (Hz).</param>
+    /// <param name="allowHighRates">
+    /// Pomiar po wysiłku: wyłącza wszystkie poprawki „podwójnego tętna”, bo przy tętnie
+    /// powyżej 120/min dawałyby połowę prawdziwej wartości.
+    /// </param>
+    public SoundMeasurement(int sampleRate, bool allowHighRates = false)
     {
-        _estimator = new SoundPulseEstimator(sampleRate);
+        _estimator = new SoundPulseEstimator(sampleRate) { AllowHighRates = allowHighRates };
         _secondsPerSample = 1.0 / sampleRate;
+        _correctOctaves = !allowHighRates;
     }
 
     /// <summary>Czas pomiaru w sekundach, liczony z liczby dostarczonych próbek.</summary>
@@ -301,8 +344,11 @@ public sealed class SoundMeasurement
         // Jeśli więc nowy odczyt jest ok. 2 razy większy od pokazywanego, traktujemy go jako
         // ten sam rytm policzony podwójnie.
         double? bpm = _latest?.Bpm;
-        if (bpm is { } raw && _smoother.Current is { } current && Math.Abs(raw / 2 - current) <= 0.1 * current)
+        if (_correctOctaves && bpm is { } raw && _smoother.Current is { } current &&
+            Math.Abs(raw / 2 - current) <= 0.1 * current)
+        {
             bpm = raw / 2;
+        }
 
         // Jak przy twarzy: wyraźny odczyt przechodzi zawsze, a nieco słabszy — gdy zgadza się z pokazywanym.
         _latestAccepted = _latest is not null && bpm is not null &&
@@ -312,8 +358,11 @@ public sealed class SoundMeasurement
         {
             // Odczyt ok. 2 razy mniejszy od pokazywanego oznacza, że dotąd liczyliśmy podwójnie:
             // zaczynamy od nowa od niższej wartości.
-            if (_smoother.Current is { } previous && Math.Abs(bpm!.Value * 2 - previous) <= 0.1 * previous)
+            if (_correctOctaves && _smoother.Current is { } previous &&
+                Math.Abs(bpm!.Value * 2 - previous) <= 0.1 * previous)
+            {
                 _smoother.Reset();
+            }
             _smoother.Add(bpm!.Value);
             _lastAcceptedTime = _time;
         }

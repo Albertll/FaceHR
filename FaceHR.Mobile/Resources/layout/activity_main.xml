@@ -194,6 +194,16 @@
                 android:visibility="gone" />
         </LinearLayout>
 
+        <!-- Tryb „Dźwięk”: wyłącza dzielenie tętna powyżej 120/min przez dwa. -->
+        <CheckBox
+            android:id="@+id/high_rate"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Po wysiłku (tętno może przekraczać 120/min)"
+            android:textColor="#E8EAED"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

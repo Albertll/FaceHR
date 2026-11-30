@@ -15,6 +15,63 @@ public readonly record struct PixelRect(int Left, int Top, int Right, int Bottom
 }
 
 /// <summary>
+/// Odcień skóry mierzonej osoby w bieżącym świetle (składowe barwy Cr i Cb). Sztywne progi skóry
+/// zawodzą, gdy światło ma inną barwę: w nagraniach przy niebieskawym oświetleniu maska obejmowała
+/// tylko 42–49% twarzy, jej brzeg przecinał środek rozkładu kolorów i zestaw pikseli migotał —
+/// mediana SNR spadała z ok. 2,6 dB do −0,9 dB. Tutaj zakres skóry jest wyśrodkowany na tym,
+/// co faktycznie widać, i powoli podąża za zmianami światła. Nie jest bezpieczny wątkowo.
+/// </summary>
+public sealed class SkinTone
+{
+    // Progi stałe: używane, dopóki odcień nie jest znany (pierwsza klatka).
+    public const int FixedCrLow = 133, FixedCrHigh = 173, FixedCbLow = 77, FixedCbHigh = 127;
+    public const int LumaLow = 40, LumaHigh = 250;
+
+    /// <summary>Połowa szerokości zakresu wokół bieżącego odcienia.</summary>
+    private const double Range = 15;
+
+    /// <summary>Skóra jest zawsze wyraźnie czerwieńsza od szarości (Cr = 128), a nie bardziej niebieska.</summary>
+    private const double CrFloor = 130, CbCeiling = 135;
+
+    /// <summary>Jak szybko odcień podąża za nowymi klatkami (ok. 0,7 s przy 30 kl./s).</summary>
+    private const double Adaptation = 0.05;
+
+    public bool IsKnown { get; private set; }
+
+    public double Cr { get; private set; }
+
+    public double Cb { get; private set; }
+
+    public double CrLow => IsKnown ? Math.Max(CrFloor, Cr - Range) : FixedCrLow;
+
+    public double CrHigh => IsKnown ? Cr + Range : FixedCrHigh;
+
+    public double CbLow => IsKnown ? Cb - Range : FixedCbLow;
+
+    public double CbHigh => IsKnown ? Math.Min(CbCeiling, Cb + Range) : FixedCbHigh;
+
+    public void Reset() => IsKnown = false;
+
+    /// <summary>Uwzględnia średnią barwę pikseli uznanych za skórę w bieżącej klatce.</summary>
+    public void Observe(double meanCr, double meanCb)
+    {
+        // Granice trzymają odcień w obszarze, w którym może leżeć ludzka skóra.
+        meanCr = Math.Clamp(meanCr, 135, 180);
+        meanCb = Math.Clamp(meanCb, 80, 128);
+        if (!IsKnown)
+        {
+            (Cr, Cb) = (meanCr, meanCb);
+            IsKnown = true;
+        }
+        else
+        {
+            Cr += Adaptation * (meanCr - Cr);
+            Cb += Adaptation * (meanCb - Cb);
+        }
+    }
+}
+
+/// <summary>
 /// Liczy średni kolor skóry bezpośrednio z klatki YUV 4:2:0 (format kamer w telefonach).
 /// Progi skóry są te same co w wersji na komputer — tam obraz jest przeliczany do YCrCb,
 /// tutaj kamera podaje go w tej przestrzeni od razu.
@@ -50,15 +107,79 @@ public static class YuvSkinSampler
         PixelRect region,
         bool requireSkin,
         out (double R, double G, double B) color,
-        out double skinFraction)
+        out double skinFraction,
+        SkinTone? tone = null,
+        bool adapt = true)
     {
         color = default;
         skinFraction = 0;
 
         region = region.ClampTo(width, height);
+        if ((region.Right / 2) - ((region.Left + 1) / 2) < 4 || (region.Bottom / 2) - ((region.Top + 1) / 2) < 4)
+            return false;
+
+        if (tone is { IsKnown: false })
+        {
+            // Pierwsza klatka: odcień ustalany z pikseli mieszczących się w progach stałych,
+            // a gdy jest ich mało (nietypowe światło) — ze środka obszaru, gdzie prawie na pewno jest skóra.
+            Sums first = Accumulate(
+                yPlane, yRowStride, uPlane, vPlane, uvRowStride, uvPixelStride, region,
+                SkinTone.FixedCrLow, SkinTone.FixedCrHigh, SkinTone.FixedCbLow, SkinTone.FixedCbHigh);
+            if (first.Skin >= MinSkinFraction * first.All)
+            {
+                tone.Observe((double)first.SkinV / first.Skin, (double)first.SkinU / first.Skin);
+            }
+            else
+            {
+                var center = new PixelRect(
+                    region.Left + region.Width / 4, region.Top + region.Height / 4,
+                    region.Right - region.Width / 4, region.Bottom - region.Height / 4);
+                Sums middle = Accumulate(
+                    yPlane, yRowStride, uPlane, vPlane, uvRowStride, uvPixelStride, center, 0, 255, 0, 255);
+                if (middle.All > 0) tone.Observe((double)middle.AllV / middle.All, (double)middle.AllU / middle.All);
+            }
+        }
+
+        Sums sums = Accumulate(
+            yPlane, yRowStride, uPlane, vPlane, uvRowStride, uvPixelStride, region,
+            tone?.CrLow ?? SkinTone.FixedCrLow, tone?.CrHigh ?? SkinTone.FixedCrHigh,
+            tone?.CbLow ?? SkinTone.FixedCbLow, tone?.CbHigh ?? SkinTone.FixedCbHigh);
+        if (sums.All == 0) return false;
+
+        skinFraction = (double)sums.Skin / sums.All;
+        // Odcień podąża za światłem tylko wtedy, gdy jest na czym go oprzeć. Gdy do bieżącego
+        // odcienia nie pasuje prawie nic (nagła zmiana światła), ustalamy go od nowa.
+        if (tone is not null && adapt)
+        {
+            if (sums.Skin >= 0.1 * sums.All)
+                tone.Observe((double)sums.SkinV / sums.Skin, (double)sums.SkinU / sums.Skin);
+            else
+                tone.Reset();
+        }
+
+        if (skinFraction >= MinSkinFraction)
+        {
+            color = ToRgb(sums.SkinY / (4.0 * sums.Skin), (double)sums.SkinU / sums.Skin, (double)sums.SkinV / sums.Skin);
+            return true;
+        }
+
+        if (requireSkin) return false;
+        color = ToRgb(sums.AllY / (4.0 * sums.All), (double)sums.AllU / sums.All, (double)sums.AllV / sums.All);
+        return true;
+    }
+
+    private readonly record struct Sums(
+        int All, int Skin, long AllY, long AllU, long AllV, long SkinY, long SkinU, long SkinV);
+
+    /// <summary>Sumuje jasność i barwę wszystkich próbek obszaru oraz tych, które mieszczą się w zakresie skóry.</summary>
+    private static Sums Accumulate(
+        ReadOnlySpan<byte> yPlane, int yRowStride,
+        ReadOnlySpan<byte> uPlane, ReadOnlySpan<byte> vPlane, int uvRowStride, int uvPixelStride,
+        PixelRect region,
+        double crLow, double crHigh, double cbLow, double cbHigh)
+    {
         int cxStart = (region.Left + 1) / 2, cxEnd = region.Right / 2;
         int cyStart = (region.Top + 1) / 2, cyEnd = region.Bottom / 2;
-        if (cxEnd - cxStart < 4 || cyEnd - cyStart < 4) return false;
 
         long allY = 0, allU = 0, allV = 0, skinY = 0, skinU = 0, skinV = 0;
         int all = 0, skin = 0;
@@ -81,7 +202,8 @@ public static class YuvSkinSampler
                 allV += v;
                 all++;
 
-                if (y4 >= 4 * 40 && y4 <= 4 * 250 && v >= 133 && v <= 173 && u >= 77 && u <= 127)
+                if (y4 >= 4 * SkinTone.LumaLow && y4 <= 4 * SkinTone.LumaHigh &&
+                    v >= crLow && v <= crHigh && u >= cbLow && u <= cbHigh)
                 {
                     skinY += y4;
                     skinU += u;
@@ -90,17 +212,7 @@ public static class YuvSkinSampler
                 }
             }
         }
-
-        skinFraction = (double)skin / all;
-        if (skinFraction >= MinSkinFraction)
-        {
-            color = ToRgb(skinY / (4.0 * skin), (double)skinU / skin, (double)skinV / skin);
-            return true;
-        }
-
-        if (requireSkin) return false;
-        color = ToRgb(allY / (4.0 * all), (double)allU / all, (double)allV / all);
-        return true;
+        return new Sums(all, skin, allY, allU, allV, skinY, skinU, skinV);
     }
 
     /// <summary>

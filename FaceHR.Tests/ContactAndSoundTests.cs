@@ -128,7 +128,7 @@ public class SoundPulseTests
     [InlineData(60)]
     [InlineData(75)]
     [InlineData(100)]
-    [InlineData(140)]
+    [InlineData(115)]
     public void Odczytuje_tetno_z_tonow_serca(double bpm)
     {
         var estimator = new SoundPulseEstimator(SampleRate);
@@ -139,6 +139,57 @@ public class SoundPulseTests
         Assert.NotNull(result);
         Assert.InRange(result.Bpm, bpm - 2, bpm + 2);
         Assert.True(result.IsReliable, $"siła okresowości = {result.Strength:F2}");
+    }
+
+    [Fact]
+    public void Dwa_rownie_glosne_tony_w_rownych_odstepach_nie_podwajaja_tetna()
+    {
+        // Tętno 80/min, ale oba tony są jednakowo głośne i wypadają dokładnie co pół uderzenia —
+        // najsilniejsza okresowość odpowiada wtedy 160/min.
+        const double period = 0.75;
+        var random = new Random(2);
+        var samples = new short[SampleRate * 12];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            double phase = ((double)i / SampleRate) % period;
+            double value = 0.01 * Gaussian(random)
+                + 0.2 * Burst(phase, 50, 0.02) + 0.2 * Burst(phase - period, 50, 0.02)
+                + 0.19 * Burst(phase - period / 2, 60, 0.02);
+            samples[i] = (short)(value * 32767);
+        }
+        var estimator = new SoundPulseEstimator(SampleRate);
+        estimator.Add(samples);
+
+        SoundPulseResult? result = estimator.Estimate();
+
+        Assert.NotNull(result);
+        Assert.InRange(result.Bpm, 78, 82);
+    }
+
+    [Fact]
+    public void Znane_ograniczenie_tetno_powyzej_120_jest_pokazywane_jako_polowa()
+    {
+        // Przy pomiarze w spoczynku to rzadki przypadek; ceną za brak podwajania
+        // jest to, że prawdziwe 140/min wychodzi jako 70/min.
+        var estimator = new SoundPulseEstimator(SampleRate);
+        estimator.Add(HeartSound(140, 12));
+
+        SoundPulseResult? result = estimator.Estimate();
+
+        Assert.NotNull(result);
+        Assert.InRange(result.Bpm, 68, 72);
+    }
+
+    [Fact]
+    public void W_trybie_po_wysilku_szybkie_tetno_nie_jest_dzielone()
+    {
+        var estimator = new SoundPulseEstimator(SampleRate) { AllowHighRates = true };
+        estimator.Add(HeartSound(140, 12));
+
+        SoundPulseResult? result = estimator.Estimate();
+
+        Assert.NotNull(result);
+        Assert.InRange(result.Bpm, 138, 142);
     }
 
     [Fact]

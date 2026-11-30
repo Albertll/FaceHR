@@ -25,6 +25,11 @@ public enum MeasurementState
 /// <param name="EstimateAccepted">Czy ostatnia estymacja została przyjęta do pokazywanego wyniku.</param>
 /// <param name="BreathsPerMinute">Wygładzona częstość oddechu (eksperymentalna) albo null.</param>
 /// <param name="Respiration">Ostatnia surowa estymacja oddechu.</param>
+/// <param name="ReadingSpread">Rozrzut pięciu ostatnich surowych odczytów tętna (odchylenie standardowe, /min).</param>
+/// <param name="RecentRange">
+/// O ile zmieniło się surowe tętno w ciągu ostatnich 12 s (największe minus najmniejsze, /min).
+/// Duża wartość tłumaczy niższy SNR: pik w widmie rozmywa się, gdy tętno nie stoi w miejscu.
+/// </param>
 public sealed record SessionStatus(
     MeasurementState State,
     double? Bpm,
@@ -35,7 +40,9 @@ public sealed record SessionStatus(
     bool EstimateUpdated,
     bool EstimateAccepted,
     double? BreathsPerMinute,
-    RespirationResult? Respiration);
+    RespirationResult? Respiration,
+    double? ReadingSpread = null,
+    double? RecentRange = null);
 
 /// <summary>
 /// Przebieg pomiaru niezależny od źródła obrazu: przyjmuje średni kolor skóry z kolejnych
@@ -57,6 +64,10 @@ public sealed class MeasurementSession
 
     private RespirationResult? _latestRespiration;
     private double _lastRespirationTime = double.NegativeInfinity;
+
+    /// <summary>Surowe odczyty tętna z ostatnich 12 s (24 estymacje) — do wskaźników diagnostycznych.</summary>
+    private readonly Queue<double> _recentRaw = new();
+    private const int RecentRawCapacity = 24;
 
     private PulseResult? _latest;
     private bool _latestAccepted;
@@ -113,6 +124,7 @@ public sealed class MeasurementSession
             _respiration.Reset();
             _breathTracker.Reset();
             _latestRespiration = null;
+            _recentRaw.Clear();
         }
 
         // Oddech zmienia się wolno i potrzebuje 30 s danych, więc wystarczy liczyć go co 2 s.
@@ -130,6 +142,15 @@ public sealed class MeasurementSession
             _lastEstimateTime = time;
             _latest = _estimator.Estimate();
             _latestAccepted = _tracker.Update(time, _latest);
+            if (_latest is null)
+            {
+                _recentRaw.Clear();
+            }
+            else
+            {
+                _recentRaw.Enqueue(_latest.Bpm);
+                while (_recentRaw.Count > RecentRawCapacity) _recentRaw.Dequeue();
+            }
         }
 
         MeasurementState state;
@@ -139,9 +160,18 @@ public sealed class MeasurementSession
         else state = MeasurementState.WeakSignal;
 
         double missing = Math.Max(0, _estimator.Options.MinWindowSeconds - _estimator.BufferedSeconds);
+        double? spread = null, range = null;
+        if (_recentRaw.Count >= 5)
+        {
+            double[] raw = _recentRaw.ToArray();
+            spread = SignalMath.StdDev(raw[^5..]);
+            range = raw.Max() - raw.Min();
+        }
+
         return new SessionStatus(
             state, _tracker.Bpm, _latest, missing, _fps, time, estimateUpdated, _latestAccepted,
-            state == MeasurementState.NoFace ? null : _breathTracker.Current, _latestRespiration);
+            state == MeasurementState.NoFace ? null : _breathTracker.Current, _latestRespiration,
+            spread, range);
     }
 
     private void UpdateFps(double time)

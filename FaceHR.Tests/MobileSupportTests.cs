@@ -141,6 +141,102 @@ public class YuvSkinSamplerTests
     }
 }
 
+/// <summary>Maska skóry dopasowująca się do barwy światła.</summary>
+public class SkinToneTests
+{
+    private const int Width = 64, Height = 48;
+
+    // Skóra w niebieskawym świetle: Cb = 131 leży poza progami stałymi (77–127).
+    private static readonly (byte Y, byte Cb, byte Cr) BluishSkin = (150, 131, 141);
+    private static readonly (byte Y, byte Cb, byte Cr) Gray = (120, 128, 128);
+
+    private static (byte[] Y, byte[] U, byte[] V) Frame((byte Y, byte Cb, byte Cr) left, (byte Y, byte Cb, byte Cr) right)
+    {
+        var y = new byte[Width * Height];
+        var u = new byte[Width * Height / 4];
+        var v = new byte[Width * Height / 4];
+        for (int row = 0; row < Height; row++)
+            for (int col = 0; col < Width; col++)
+                y[row * Width + col] = col < Width / 2 ? left.Y : right.Y;
+        for (int row = 0; row < Height / 2; row++)
+        {
+            for (int col = 0; col < Width / 2; col++)
+            {
+                var c = col < Width / 4 ? left : right;
+                u[row * (Width / 2) + col] = c.Cb;
+                v[row * (Width / 2) + col] = c.Cr;
+            }
+        }
+        return (y, u, v);
+    }
+
+    private static bool Sample((byte[] Y, byte[] U, byte[] V) f, SkinTone? tone, out double fraction) =>
+        YuvSkinSampler.TrySample(
+            f.Y, Width, f.U, f.V, Width / 2, 1, Width, Height,
+            new PixelRect(0, 0, Width, Height), requireSkin: true, out _, out fraction, tone);
+
+    [Fact]
+    public void Progi_stale_gubia_skore_w_niebieskawym_swietle_a_dopasowane_nie()
+    {
+        var frame = Frame(BluishSkin, BluishSkin);
+
+        Assert.False(Sample(frame, tone: null, out double fixedFraction));
+        Assert.Equal(0, fixedFraction);
+
+        var tone = new SkinTone();
+        Assert.True(Sample(frame, tone, out double adaptedFraction));
+        Assert.Equal(1.0, adaptedFraction, 6);
+        Assert.True(tone.IsKnown);
+    }
+
+    [Fact]
+    public void Dopasowana_maska_nadal_odrzuca_szare_tlo()
+    {
+        var tone = new SkinTone();
+        Sample(Frame(BluishSkin, BluishSkin), tone, out _);
+
+        Assert.True(Sample(Frame(BluishSkin, Gray), tone, out double fraction));
+        Assert.InRange(fraction, 0.49, 0.51);
+    }
+
+    [Fact]
+    public void Odcien_podaza_za_powolna_zmiana_swiatla()
+    {
+        var tone = new SkinTone();
+        // Barwa skóry przesuwa się stopniowo (zachód słońca, chmura): Cb od 110 do 131.
+        for (int cb = 110; cb <= 131; cb++)
+        {
+            var frame = Frame((150, (byte)cb, 150), (150, (byte)cb, 150));
+            for (int repeat = 0; repeat < 30; repeat++)
+                Assert.True(Sample(frame, tone, out double fraction) && fraction > 0.99, $"Cb = {cb}");
+        }
+    }
+
+    [Fact]
+    public void Nagla_zmiana_swiatla_ustala_odcien_od_nowa()
+    {
+        var tone = new SkinTone();
+        Sample(Frame((150, 100, 165), (150, 100, 165)), tone, out _);
+
+        // Zupełnie inna barwa: pierwsza klatka nie pasuje, kolejna już tak.
+        var changed = Frame(BluishSkin, BluishSkin);
+        Sample(changed, tone, out _);
+
+        Assert.True(Sample(changed, tone, out double fraction));
+        Assert.Equal(1.0, fraction, 6);
+    }
+
+    [Fact]
+    public void Odcien_nie_dopasowuje_sie_do_nie_skory()
+    {
+        var tone = new SkinTone();
+        var blue = Frame((70, 200, 100), (70, 200, 100));
+
+        Assert.False(Sample(blue, tone, out double fraction));
+        Assert.Equal(0, fraction);
+    }
+}
+
 public class ImageGeometryTests
 {
     // Klatka z matrycy 640×480; obraz obrócony do pionu ma wtedy 480×640 (dla 90 i 270 stopni).

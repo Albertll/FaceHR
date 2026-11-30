@@ -45,6 +45,7 @@ public class MainActivity : ComponentActivity
     private ProgressBar _quality = null!;
     private WaveformView _waveform = null!;
     private CheckBox _record = null!;
+    private CheckBox _highRate = null!;
     private Button _switchCamera = null!;
     private Button _torch = null!;
     private Button _modeFace = null!, _modeFinger = null!, _modeSound = null!;
@@ -88,6 +89,16 @@ public class MainActivity : ComponentActivity
 
         _record = FindViewById<CheckBox>(Resource.Id.record)!;
         _record.CheckedChange += (_, e) => _analyzer.Recording = e.IsChecked;
+
+        _highRate = FindViewById<CheckBox>(Resource.Id.high_rate)!;
+        _highRate.CheckedChange += (_, _) =>
+        {
+            // Ustawienie działa od początku nagrywania, więc pomiar z dźwięku zaczyna się od nowa.
+            if (_mode != Mode.Sound || _sound is not { IsRunning: true }) return;
+            _sound.Stop();
+            ResetReadings();
+            StartSound();
+        };
 
         _switchCamera = FindViewById<Button>(Resource.Id.switch_camera)!;
         _switchCamera.Click += (_, _) => SwitchCamera();
@@ -170,6 +181,7 @@ public class MainActivity : ComponentActivity
         _torch.Visibility = _mode == Mode.Finger ? ViewStates.Visible : ViewStates.Gone;
         _torch.Text = _torchOn ? "Latarka: wł." : "Latarka: wył.";
         _breath.Visibility = _mode == Mode.Face ? ViewStates.Visible : ViewStates.Gone;
+        _highRate.Visibility = _mode == Mode.Sound ? ViewStates.Visible : ViewStates.Gone;
 
         _modeHint.Visibility = _mode == Mode.Sound ? ViewStates.Visible : ViewStates.Gone;
         _modeHint.Text =
@@ -321,6 +333,7 @@ public class MainActivity : ComponentActivity
     {
         if (_sound is not { } sound) return;
         sound.Recording = _record.Checked;
+        sound.AllowHighRates = _highRate.Checked;
         _status.Text = "Słucham… przyłóż mikrofon do klatki piersiowej albo szyi.";
         sound.Start();
         UpdateControls();

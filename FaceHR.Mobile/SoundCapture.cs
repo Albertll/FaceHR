@@ -31,6 +31,9 @@ internal sealed class SoundCapture
     /// <summary>Czy obwiednia i odczyty mają być zapisywane do pliku (ustawiane przed startem).</summary>
     public bool Recording { get; set; } = true;
 
+    /// <summary>Pomiar po wysiłku: tętno może przekraczać 120/min (ustawiane przed startem).</summary>
+    public bool AllowHighRates { get; set; }
+
     public bool IsRunning => _running;
 
     public void Start()
@@ -62,7 +65,7 @@ internal sealed class SoundCapture
                 return;
             }
 
-            var measurement = new SoundMeasurement(SampleRate);
+            var measurement = new SoundMeasurement(SampleRate, AllowHighRates);
             var pending = new List<double>();
             if (Recording)
             {

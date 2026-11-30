@@ -51,6 +51,23 @@ public class VisionTests
     }
 
     [Fact]
+    public void Probnik_z_dopasowanym_odcieniem_widzi_skore_w_niebieskawym_swietle()
+    {
+        // Kolor B, G, R = 158, 145, 170 daje Cb ok. 130 — poza progami stałymi (do 127).
+        using var frame = new Mat(200, 200, MatType.CV_8UC3, new Scalar(158, 145, 170));
+        using var sampler = new SkinSampler();
+        var region = new Rect(0, 0, 200, 200);
+
+        Assert.False(sampler.TrySample(frame, region, requireSkin: true, out _, out double fixedFraction));
+        Assert.True(fixedFraction < 0.05);
+
+        var tone = new SkinTone();
+        Assert.True(sampler.TrySample(frame, region, requireSkin: true, out Scalar mean, out double adapted, tone));
+        Assert.True(adapted > 0.95);
+        Assert.Equal(170, mean.Val2, 3);
+    }
+
+    [Fact]
     public void Caly_tor_odczytuje_tetno_z_syntetycznego_wideo()
     {
         // Puls zmienia kolor o ułamek poziomu jasności (mniej niż 1/255); dopiero

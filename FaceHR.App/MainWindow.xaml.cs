@@ -31,6 +31,7 @@ public partial class MainWindow : Window
 
         CameraBox.ItemsSource = Enumerable.Range(0, 4).Select(i => $"Kamera {i}").ToArray();
         CameraBox.SelectedIndex = 0;
+        ResetReadings();
 
         _worker = new CaptureWorker(System.IO.File.Exists(FaceModelPath) ? FaceModelPath : null);
         _worker.FrameProcessed += OnFrameProcessed;
@@ -146,11 +147,8 @@ public partial class MainWindow : Window
         };
 
         var details = new List<string> { $"{status.Fps:0} kl./s" };
-        if (status.Pulse is { } pulse)
-        {
-            details.Add($"SNR {pulse.SnrDb:+0.0;-0.0} dB");
-            details.Add($"okno {pulse.WindowSeconds:0} s");
-        }
+        if (status.Pulse is { } pulse) details.Add($"okno {pulse.WindowSeconds:0} s");
+        ShowDiagnostics(status);
         if (!status.TracksFace) details.Add("bez modelu twarzy");
         if (_worker.RecordingPath is not null) details.Add("zapis włączony");
         if (status.Fps is > 0 and < 20) details.Add("mało klatek — pomiar może być niedokładny");
@@ -161,6 +159,28 @@ public partial class MainWindow : Window
             _shownPulse = status.Pulse;
             DrawWaveform();
         }
+    }
+
+    /// <summary>Wypełnia panel diagnostyki; kolejność wierszy odpowiada etykietom w XAML.</summary>
+    private void ShowDiagnostics(FrameStatus status)
+    {
+        const string none = "—";
+        var culture = CultureInfo.GetCultureInfo("pl-PL");
+        FrameDiagnostics? d = status.Diagnostics;
+        bool measuring = status.State != MeasurementState.NoFace;
+        PulseResult? pulse = measuring ? status.Pulse : null;
+
+        string[] lines =
+        [
+            pulse is null ? none : string.Format(culture, "{0:+0.0;-0.0} / {1:0.0} dB", pulse.SnrDb, pulse.ThresholdDb),
+            pulse is null || d?.ReadingSpread is not { } spread ? none : string.Format(culture, "±{0:0.0} /min", spread),
+            pulse is null || d?.RecentRange is not { } range ? none : string.Format(culture, "{0:0} /min", range),
+            pulse is null || d is null || d.ZonesMeasured == 0 ? none : $"{d.ZonesAgreeing} z {d.ZonesMeasured}",
+            pulse is null || double.IsNaN(pulse.Autocorrelation) ? none : string.Format(culture, "{0:0.00}", pulse.Autocorrelation),
+            measuring ? string.Format(culture, "{0:0}%", 100 * status.SkinFraction) : none,
+            measuring && d?.Motion is { } motion ? string.Format(culture, "{0:0.0}%", 100 * motion) : none,
+        ];
+        DiagnosticsText.Text = string.Join(Environment.NewLine, lines);
     }
 
     private void DrawWaveform()
@@ -218,6 +238,7 @@ public partial class MainWindow : Window
         BreathText.Text = "Oddech: --";
         QualityBar.Value = 0;
         DetailsText.Text = "";
+        DiagnosticsText.Text = string.Join(Environment.NewLine, Enumerable.Repeat("—", 7));
         _shownPulse = null;
         DrawWaveform();
     }

@@ -53,6 +53,7 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
 
     // --- stan wątku analizy obrazu
     private MeasurementSession _session = new();
+    private readonly SkinTone _skinTone = new();
     private byte[] _y = [], _u = [], _v = [];
     private long _firstTimestamp = -1;
     private double _lastTime = double.NegativeInfinity;
@@ -138,6 +139,7 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
                 _missed = 0;
                 _generation++;
             }
+            _skinTone.Reset();
             _firstTimestamp = -1;
             _lastTime = double.NegativeInfinity;
             _lastDetectionStart = double.NegativeInfinity;
@@ -199,7 +201,7 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
             region = area;
             if (YuvSkinSampler.TrySample(
                     _y, yStride, _u, _v, uvStride, uvPixelStride,
-                    width, height, area, requireSkin: false, out var color, out skinFraction))
+                    width, height, area, requireSkin: false, out var color, out skinFraction, _skinTone))
             {
                 sample = color;
             }
@@ -212,7 +214,7 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
                 PixelRect zone = ImageGeometry.UprightToBuffer(parts[i], rotation, width, height);
                 if (YuvSkinSampler.TrySample(
                         _y, yStride, _u, _v, uvStride, uvPixelStride,
-                        width, height, zone, requireSkin: false, out var zoneColor, out _))
+                        width, height, zone, requireSkin: false, out var zoneColor, out _, _skinTone, adapt: false))
                 {
                     zones[i] = zoneColor;
                 }

@@ -31,7 +31,21 @@ public sealed record FrameStatus(
     bool EstimateAccepted,
     (double R, double G, double B)?[]? Zones,
     double? BreathsPerMinute = null,
-    RespirationResult? Respiration = null);
+    RespirationResult? Respiration = null,
+    FrameDiagnostics? Diagnostics = null);
+
+/// <summary>Parametry pomocnicze pokazywane w panelu diagnostyki; nie wpływają na wynik.</summary>
+/// <param name="ReadingSpread">Rozrzut pięciu ostatnich surowych odczytów (/min).</param>
+/// <param name="RecentRange">Zmiana surowego tętna w ostatnich 12 s (/min).</param>
+/// <param name="ZonesAgreeing">Ile stref twarzy z osobna wskazuje to samo tętno (do 4/min różnicy).</param>
+/// <param name="ZonesMeasured">Ile stref dało własny odczyt.</param>
+/// <param name="Motion">Największe przesunięcie lub zmiana rozmiaru twarzy w ostatniej sekundzie, jako ułamek jej szerokości.</param>
+public sealed record FrameDiagnostics(
+    double? ReadingSpread,
+    double? RecentRange,
+    int ZonesAgreeing,
+    int ZonesMeasured,
+    double? Motion);
 
 /// <summary>
 /// Cały tor pomiaru dla jednej klatki: twarz → obszar skóry → średni kolor → tętno.
@@ -45,7 +59,14 @@ public sealed class PulsePipeline : IDisposable
 
     private readonly FaceTracker? _tracker;
     private readonly SkinSampler _sampler = new();
+    private readonly SkinTone _skinTone = new();
     private readonly MeasurementSession _session = new();
+
+    // Diagnostyka: osobne estymatory dla czoła i policzków oraz historia położenia twarzy z ostatniej sekundy.
+    private readonly PulseEstimator[] _zoneEstimators =
+        Enumerable.Range(0, FaceZones.Count).Select(_ => new PulseEstimator()).ToArray();
+    private readonly Queue<(double Time, double X, double Y, double Width)> _positions = new();
+    private int _zonesAgreeing, _zonesMeasured;
 
     /// <param name="faceModelPath">
     /// Ścieżka do modelu YuNet. Null włącza tryb bez wykrywania twarzy:
@@ -69,9 +90,14 @@ public sealed class PulsePipeline : IDisposable
         (double R, double G, double B)? sample = null;
         double skinFraction = 0;
         if (region is { } area &&
-            _sampler.TrySample(frame, area, requireSkin: _tracker is null, out Scalar mean, out skinFraction))
+            _sampler.TrySample(frame, area, requireSkin: _tracker is null, out Scalar mean, out skinFraction, _skinTone))
         {
             sample = (mean.Val2, mean.Val1, mean.Val0);
+        }
+        else
+        {
+            // Twarzy albo skóry nie ma: następna osoba albo inne światło zaczynają od nowego odcienia.
+            _skinTone.Reset();
         }
 
         (double R, double G, double B)?[]? zones = face is { } box ? SampleZones(frame, box) : null;
@@ -86,10 +112,62 @@ public sealed class PulsePipeline : IDisposable
         if (drawOverlay && region is { } shown)
             Cv2.Rectangle(frame, shown, sample is not null ? ActiveColor : IdleColor, 2, LineTypes.AntiAlias);
 
+        var diagnostics = new FrameDiagnostics(
+            status.ReadingSpread, status.RecentRange,
+            UpdateZoneAgreement(time, zones, status), _zonesMeasured,
+            UpdateMotion(time, region));
+
         return new FrameStatus(
             status.State, status.Bpm, status.Pulse, status.SecondsToFirstReading, status.Fps,
             skinFraction, TracksFace, time, sample, region, status.EstimateUpdated, status.EstimateAccepted, zones,
-            status.BreathsPerMinute, status.Respiration);
+            status.BreathsPerMinute, status.Respiration, diagnostics);
+    }
+
+    /// <summary>
+    /// Liczy tętno osobno z czoła i z każdego policzka i sprawdza, ile stref zgadza się
+    /// z wynikiem z całego obszaru. Przeliczane razem z główną estymacją (co pół sekundy).
+    /// </summary>
+    private int UpdateZoneAgreement(double time, (double R, double G, double B)?[]? zones, SessionStatus status)
+    {
+        for (int i = 0; i < _zoneEstimators.Length; i++)
+        {
+            if (zones is not null && i < zones.Length && zones[i] is { } color)
+                _zoneEstimators[i].Add(time, color.R, color.G, color.B);
+        }
+
+        if (!status.EstimateUpdated) return _zonesAgreeing;
+
+        _zonesAgreeing = 0;
+        _zonesMeasured = 0;
+        if (status.Pulse is not { } main) return 0;
+        foreach (PulseEstimator estimator in _zoneEstimators)
+        {
+            // Estymator sam czyści bufor po przerwie w danych, więc stare próbki nie zafałszują wyniku.
+            if (time - estimator.LastSampleTime > 1 || estimator.Estimate() is not { } zone) continue;
+            _zonesMeasured++;
+            if (Math.Abs(zone.Bpm - main.Bpm) <= 4) _zonesAgreeing++;
+        }
+        return _zonesAgreeing;
+    }
+
+    /// <summary>Największa zmiana położenia lub rozmiaru twarzy względem stanu sprzed sekundy.</summary>
+    private double? UpdateMotion(double time, Rect? region)
+    {
+        if (region is not { } r)
+        {
+            _positions.Clear();
+            return null;
+        }
+
+        _positions.Enqueue((time, r.X + r.Width / 2.0, r.Y + r.Height / 2.0, r.Width));
+        while (_positions.Count > 1 && _positions.Peek().Time < time - 1.0) _positions.Dequeue();
+
+        var past = _positions.Peek();
+        if (time - past.Time < 0.5 || past.Width <= 0) return null;
+        double shiftX = Math.Abs(r.X + r.Width / 2.0 - past.X) / past.Width;
+        double shiftY = Math.Abs(r.Y + r.Height / 2.0 - past.Y) / past.Width;
+        double resize = Math.Abs(r.Width - past.Width) / past.Width;
+        return Math.Max(resize, Math.Max(shiftX, shiftY));
     }
 
     /// <summary>Średni kolor czoła i policzków — tylko do zapisu, nie wpływa na pokazywany wynik.</summary>
@@ -100,7 +178,7 @@ public sealed class PulsePipeline : IDisposable
         for (int i = 0; i < parts.Length; i++)
         {
             var zone = new Rect(parts[i].Left, parts[i].Top, parts[i].Width, parts[i].Height);
-            if (_sampler.TrySample(frame, zone, requireSkin: false, out Scalar mean, out _))
+            if (_sampler.TrySample(frame, zone, requireSkin: false, out Scalar mean, out _, _skinTone, adapt: false))
                 zones[i] = (mean.Val2, mean.Val1, mean.Val0);
         }
         return zones;

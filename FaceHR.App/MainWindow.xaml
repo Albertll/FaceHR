@@ -2,7 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="FaceHR — tętno z kamerki"
-        Width="1040" Height="660" MinWidth="860" MinHeight="540"
+        Width="1060" Height="800" MinWidth="880" MinHeight="740"
         Background="#14171C" Foreground="#E8EAED" FontFamily="Segoe UI"
         WindowStartupLocation="CenterScreen"
         Closing="OnClosing">
@@ -124,6 +124,28 @@
                                Text="Kliknij Start, aby włączyć kamerę." />
                     <TextBlock x:Name="DetailsText" TextWrapping="Wrap" FontSize="12" Margin="0,10,0,0"
                                Foreground="{StaticResource MutedBrush}" />
+
+                    <!-- Parametry pomocnicze: nie wpływają na wynik, pomagają zrozumieć, skąd bierze się jakość. -->
+                    <TextBlock Text="DIAGNOSTYKA" Style="{StaticResource Caption}" Margin="0,16,0,6" />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" FontSize="13" LineHeight="21" LineStackingStrategy="BlockLineHeight"
+                                   Foreground="{StaticResource MutedBrush}"
+                                   ToolTip="SNR: udział mocy w piku tętna; powyżej progu odczyt jest wyraźny.&#x0a;Rozrzut odczytów: jak bardzo różni się pięć ostatnich surowych odczytów.&#x0a;Zmiana tętna: o ile surowe tętno zmieniło się w ostatnich 12 s — duża wartość obniża SNR mimo dobrego sygnału.&#x0a;Zgodność stref: ile z trzech stref (czoło, policzki) wskazuje z osobna to samo tętno.&#x0a;Powtarzalność: na ile przebieg powtarza się z okresem tętna (0–1).&#x0a;Pokrycie skórą: jaka część mierzonego obszaru została uznana za skórę.&#x0a;Ruch twarzy: przesunięcie lub zmiana rozmiaru w ostatniej sekundzie, w procentach szerokości twarzy.">
+                            <Run Text="SNR / próg" /><LineBreak />
+                            <Run Text="Rozrzut odczytów" /><LineBreak />
+                            <Run Text="Zmiana tętna w 12 s" /><LineBreak />
+                            <Run Text="Zgodność stref" /><LineBreak />
+                            <Run Text="Powtarzalność" /><LineBreak />
+                            <Run Text="Pokrycie skórą" /><LineBreak />
+                            <Run Text="Ruch twarzy" />
+                        </TextBlock>
+                        <TextBlock x:Name="DiagnosticsText" Grid.Column="1" FontSize="13" LineHeight="21"
+                                   LineStackingStrategy="BlockLineHeight" TextAlignment="Right" />
+                    </Grid>
                 </StackPanel>
             </DockPanel>
         </Border>
