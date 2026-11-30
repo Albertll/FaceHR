@@ -67,7 +67,20 @@ public sealed record PulseResult(
     double[] Waveform,
     double WindowSeconds,
     double ThresholdDb,
-    double Autocorrelation = double.NaN);
+    double Autocorrelation = double.NaN)
+{
+    /// <summary>
+    /// Widmo mocy w paśmie tętna, unormowane tak, że średnia wartość prążka to 1 (pik pulsu
+    /// ma wtedy kilkanaście i więcej, sam szum rzadko przekracza 4). Dla <see cref="PulseRidgeTracker"/>.
+    /// </summary>
+    public double[]? BandSpectrum { get; init; }
+
+    /// <summary>Tętno odpowiadające pierwszemu prążkowi <see cref="BandSpectrum"/>.</summary>
+    public double BandStartBpm { get; init; }
+
+    /// <summary>Odstęp między kolejnymi prążkami <see cref="BandSpectrum"/>, w uderzeniach/min.</summary>
+    public double BandStepBpm { get; init; }
+}
 
 /// <summary>
 /// Wyznacza tętno ze średnich wartości RGB skóry: przepróbkowanie do stałej
@@ -189,6 +202,11 @@ public sealed class PulseEstimator
 
         double threshold = ReliableThresholdDb(span);
         double quality = Math.Clamp(0.4 + (snrDb - threshold) / 10, 0, 1);
+
+        int bins = kHigh - kLow + 1;
+        var band = new double[bins];
+        for (int k = 0; k < bins; k++) band[k] = Power(kLow + k) * bins / bandPower;
+
         return new PulseResult(
             peakHz * 60,
             snrDb,
@@ -198,7 +216,12 @@ public sealed class PulseEstimator
             pulse,
             span,
             threshold,
-            PeriodAutocorrelation(pulse, fs / peakHz));
+            PeriodAutocorrelation(pulse, fs / peakHz))
+        {
+            BandSpectrum = band,
+            BandStartBpm = kLow * binHz * 60,
+            BandStepBpm = binHz * 60,
+        };
     }
 
     /// <summary>Autokorelacja znormalizowanego przebiegu przy okresie tętna (najlepsza z ±2 próbek).</summary>

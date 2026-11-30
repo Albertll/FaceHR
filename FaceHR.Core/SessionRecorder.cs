@@ -20,7 +20,8 @@ public sealed class SessionRecorder : IDisposable
 
     public const string EstimatesHeader =
         "time_s,state,bpm_raw,snr_db,threshold_db,reliable,accepted,bpm_shown,window_s,fps," +
-        "resp_shown,resp_fused,resp_chroma,resp_amp,resp_freq,resp_motion,resp_quality,resp_calm,resp_agree";
+        "resp_shown,resp_fused,resp_chroma,resp_amp,resp_freq,resp_motion,resp_quality,resp_calm,resp_agree," +
+        "ridge_bpm,ridge_strength";
 
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
@@ -94,6 +95,7 @@ public sealed class SessionRecorder : IDisposable
     /// <summary>Zapisuje wynik jednej próby estymacji (także nieudanej — wtedy pola wyniku są puste).</summary>
     /// <param name="shownBreaths">Pokazywana częstość oddechu albo null.</param>
     /// <param name="respiration">Ostatnia surowa estymacja oddechu (wszystkie metody) albo null.</param>
+    /// <param name="ridge">Ostatni odczyt ze śledzenia tętna albo null.</param>
     public void WriteEstimate(
         double time,
         string state,
@@ -102,7 +104,8 @@ public sealed class SessionRecorder : IDisposable
         double? shownBpm,
         double fps,
         double? shownBreaths = null,
-        RespirationResult? respiration = null)
+        RespirationResult? respiration = null,
+        RidgeReading? ridge = null)
     {
         var line = new StringBuilder(96);
         line.Append(time.ToString("F3", Inv)).Append(',').Append(state).Append(',');
@@ -129,13 +132,22 @@ public sealed class SessionRecorder : IDisposable
             .Append(respiration?.Motion?.ToString("F1", Inv)).Append(',')
             .Append(respiration?.Quality.ToString("F2", Inv)).Append(',')
             .Append(respiration is null ? "" : respiration.Calm ? "1" : "0").Append(',')
-            .Append(respiration?.Agreeing.ToString(Inv));
+            .Append(respiration?.Agreeing.ToString(Inv)).Append(',')
+            .Append(ridge?.Bpm.ToString("F2", Inv)).Append(',')
+            .Append(ridge?.Strength.ToString("F2", Inv));
         _estimates.WriteLine(line.ToString());
 
         // Estymacje są rzadkie (2 na sekundę), więc zapis na dysk przy każdej nic nie kosztuje,
         // a nagłe zamknięcie programu nie gubi danych.
         _samples.Flush();
         _estimates.Flush();
+    }
+
+    /// <summary>Zapisuje podsumowanie pomiaru do osobnego pliku tekstowego obok plików CSV.</summary>
+    public void WriteSummary(SessionSummary summary)
+    {
+        string path = SamplesPath[..^"_samples.csv".Length] + "_summary.txt";
+        File.WriteAllText(path, summary.Describe() + Environment.NewLine, new UTF8Encoding(false));
     }
 
     public void Dispose()

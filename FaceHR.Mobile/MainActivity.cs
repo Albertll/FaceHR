@@ -44,6 +44,8 @@ public class MainActivity : ComponentActivity
     private TextView _details = null!;
     private ProgressBar _quality = null!;
     private WaveformView _waveform = null!;
+    private TrendView _trend = null!;
+    private FrameLayout _trendContainer = null!;
     private CheckBox _record = null!;
     private CheckBox _highRate = null!;
     private Button _switchCamera = null!;
@@ -77,6 +79,9 @@ public class MainActivity : ComponentActivity
         _quality = FindViewById<ProgressBar>(Resource.Id.quality)!;
         _waveform = new WaveformView(this);
         FindViewById<FrameLayout>(Resource.Id.wave_container)!.AddView(_waveform);
+        _trend = new TrendView(this);
+        _trendContainer = FindViewById<FrameLayout>(Resource.Id.trend_container)!;
+        _trendContainer.AddView(_trend);
 
         _logDirectory = System.IO.Path.Combine(
             GetExternalFilesDir(null)?.AbsolutePath ?? FilesDir!.AbsolutePath, "logs");
@@ -182,6 +187,8 @@ public class MainActivity : ComponentActivity
         _torch.Text = _torchOn ? "Latarka: wł." : "Latarka: wył.";
         _breath.Visibility = _mode == Mode.Face ? ViewStates.Visible : ViewStates.Gone;
         _highRate.Visibility = _mode == Mode.Sound ? ViewStates.Visible : ViewStates.Gone;
+        // Wykres tętna jest zasilany pomiarem z kamery; w trybie „Dźwięk” go nie ma.
+        _trendContainer.Visibility = _mode == Mode.Sound ? ViewStates.Gone : ViewStates.Visible;
 
         _modeHint.Visibility = _mode == Mode.Sound ? ViewStates.Visible : ViewStates.Gone;
         _modeHint.Text =
@@ -355,14 +362,25 @@ public class MainActivity : ComponentActivity
             ? 0
             : (int)Math.Round(100 * (status.Pulse?.Quality ?? 0));
 
-        _status.Text = _mode == Mode.Finger ? FingerMessage(status, report.FrameColor) : FaceMessage(status);
+        _status.Text = _mode == Mode.Finger
+            ? FingerMessage(status, report.FrameColor)
+            : FaceMessage(status, report.Hint);
+
+        bool present = status.State != MeasurementState.NoFace;
+        _trend.Add(
+            status.Time,
+            present ? status.Bpm : null,
+            status.State == MeasurementState.Measuring,
+            present ? status.Pulse?.Quality ?? 0 : 0);
 
         var details = new List<string> { string.Create(CultureInfo.InvariantCulture, $"{status.Fps:0} kl./s") };
         if (status.Pulse is { } pulse)
         {
-            details.Add(string.Create(CultureInfo.InvariantCulture, $"SNR {pulse.SnrDb:+0.0;-0.0} dB"));
+            details.Add(string.Create(CultureInfo.InvariantCulture, $"SNR {pulse.SnrDb:+0.0;-0.0;0.0} dB"));
             details.Add(string.Create(CultureInfo.InvariantCulture, $"okno {pulse.WindowSeconds:0} s"));
         }
+        if (present && status.Ridge is { } ridge)
+            details.Add(string.Create(CultureInfo.InvariantCulture, $"śledzenie {ridge.Strength:0.0}"));
         if (_mode == Mode.Face && status.State != MeasurementState.NoFace)
             details.Add(string.Create(CultureInfo.InvariantCulture, $"skóra {100 * report.SkinFraction:0}%"));
         if (_mode == Mode.Finger && report.FrameColor is { } color)
@@ -374,16 +392,20 @@ public class MainActivity : ComponentActivity
         _waveform.Show(status.State == MeasurementState.NoFace ? null : status.Pulse);
     }
 
-    private string FaceMessage(SessionStatus status) => status.State switch
+    private string FaceMessage(SessionStatus status, MeasurementHint hint) => status.State switch
     {
         MeasurementState.NoFace => _useFrontCamera
             ? "Nie widzę twarzy. Ustaw telefon tak, żeby była w kadrze."
             : "Nie widzę twarzy. Skieruj tylną kamerę na twarz.",
         MeasurementState.Collecting =>
             $"Zbieram dane… jeszcze ok. {Math.Ceiling(status.SecondsToFirstReading):0} s. Nie ruszaj się.",
-        MeasurementState.WeakSignal =>
-            "Sygnał jest za słaby. Oprzyj telefon i zadbaj o równe, jasne światło na twarzy.",
-        _ => "Pomiar stabilny.",
+        // Przy słabym sygnale konkretna przyczyna, jeśli da się ją wskazać; inaczej rada ogólna.
+        MeasurementState.WeakSignal => hint == MeasurementHint.None
+            ? "Sygnał jest za słaby. Oprzyj telefon i zadbaj o równe, jasne światło na twarzy."
+            : "Sygnał jest za słaby. " + MeasurementHints.Text(hint),
+        _ => hint == MeasurementHint.None
+            ? "Pomiar stabilny."
+            : "Pomiar stabilny. " + MeasurementHints.Text(hint),
     };
 
     private string FingerMessage(SessionStatus status, (double R, double G, double B)? color) => status.State switch
@@ -440,6 +462,7 @@ public class MainActivity : ComponentActivity
         _quality.Progress = 0;
         _details.Text = "";
         _waveform.Show(null);
+        _trend.Clear();
     }
 
     // ---------------------------------------------------------- cykl życia

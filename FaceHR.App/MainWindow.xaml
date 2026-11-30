@@ -1,8 +1,8 @@
-﻿<Window x:Class="FaceHR.App.MainWindow"
+<Window x:Class="FaceHR.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="FaceHR — tętno z kamerki"
-        Width="1060" Height="800" MinWidth="880" MinHeight="740"
+        Width="1100" Height="860" MinWidth="980" MinHeight="780"
         Background="#14171C" Foreground="#E8EAED" FontFamily="Segoe UI"
         WindowStartupLocation="CenterScreen"
         Closing="OnClosing">
@@ -56,7 +56,8 @@
         </Grid.ColumnDefinitions>
         <Grid.RowDefinitions>
             <RowDefinition Height="*" />
-            <RowDefinition Height="150" />
+            <RowDefinition Height="112" />
+            <RowDefinition Height="208" />
         </Grid.RowDefinitions>
 
         <!-- Obraz z kamery -->
@@ -69,20 +70,78 @@
             </Grid>
         </Border>
 
-        <!-- Przebieg pulsu -->
+        <!-- Tętno w czasie, z linią jakości sygnału w tle -->
         <Border Grid.Row="1" Grid.Column="0" Margin="0,12,0,0"
-                Background="{StaticResource PanelBrush}" CornerRadius="10" Padding="14,10">
+                Background="{StaticResource PanelBrush}" CornerRadius="10" Padding="14,10"
+                ToolTip="Czerwona linia: pokazywane tętno z ostatnich 5 minut (przerwa = brak odczytu; cieńsza linia = ostatnia pewna wartość przy słabym sygnale).&#x0a;Zielona, słabo widoczna linia: jakość sygnału, od zera (dół wykresu) do pełnej (góra).">
             <DockPanel>
-                <TextBlock DockPanel.Dock="Top" Text="SYGNAŁ PULSU (OSTATNIE SEKUNDY)" Style="{StaticResource Caption}" />
-                <Canvas x:Name="WaveCanvas" ClipToBounds="True" Margin="0,6,0,0" SizeChanged="OnWaveCanvasSizeChanged">
-                    <Polyline x:Name="WaveLine" Stroke="{StaticResource AccentBrush}"
-                              StrokeThickness="2" StrokeLineJoin="Round" />
-                </Canvas>
+                <DockPanel DockPanel.Dock="Top">
+                    <TextBlock DockPanel.Dock="Right" FontSize="11" Foreground="{StaticResource MutedBrush}">
+                        <Run Text="▬" Foreground="{StaticResource AccentBrush}" /><Run Text=" tętno    " /><Run Text="▬" Foreground="#5BD67A" /><Run Text=" jakość sygnału" />
+                    </TextBlock>
+                    <TextBlock Text="TĘTNO W CZASIE (OSTATNIE 5 MIN)" Style="{StaticResource Caption}" />
+                </DockPanel>
+                <Canvas x:Name="TrendCanvas" ClipToBounds="True" Margin="0,6,0,0" SizeChanged="OnTrendCanvasSizeChanged" />
             </DockPanel>
         </Border>
 
+        <Grid Grid.Row="2" Grid.Column="0" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Przebieg pulsu -->
+            <Border Grid.Column="0" Background="{StaticResource PanelBrush}" CornerRadius="10" Padding="14,10">
+                <DockPanel>
+                    <TextBlock DockPanel.Dock="Top" Text="SYGNAŁ PULSU (OSTATNIE SEKUNDY)" Style="{StaticResource Caption}" />
+                    <Canvas x:Name="WaveCanvas" ClipToBounds="True" Margin="0,6,0,0" SizeChanged="OnWaveCanvasSizeChanged">
+                        <Polyline x:Name="WaveLine" Stroke="{StaticResource AccentBrush}"
+                                  StrokeThickness="2" StrokeLineJoin="Round" />
+                    </Canvas>
+                </DockPanel>
+            </Border>
+
+            <!-- Warianty obszaru pomiaru liczone równolegle; pokazywane tętno bierze się tylko z „Obecnego”. -->
+            <Border Grid.Column="1" Margin="12,0,0,0" Background="{StaticResource PanelBrush}"
+                    CornerRadius="10" Padding="14,10"
+                    ToolTip="Tętno liczone różnymi wariantami — do porównania, który radzi sobie najlepiej. Wszystkie obszary korzystają ze śledzenia tętna (ciągła ścieżka przez kolejne widma, opóźnienie ok. 3 s).&#x0a;Obecny: 70% szerokości twarzy, zwykła maska skóry — z niego pochodzi duży wynik (w nawiasie siła ścieżki; odczyt jest pewny od 5,5).&#x0a;Szeroki: twarz niemal od krawędzi do krawędzi.&#x0a;Otoczenie: także uszy i szyja, tylko piksele w odcieniu skóry.&#x0a;Ścisła maska: obecny obszar, ale tylko piksele najbliższe typowej barwie i jasności skóry (w nawiasie: jaka część obszaru została).&#x0a;Ścisła maska 1/4: to samo, ale maska liczona na obrazie pomniejszonym czterokrotnie, żeby jej brzeg mniej migotał.&#x0a;Punkty twarzy: obszar wyznaczony z położenia oczu i ust zamiast z ramki detektora.&#x0a;Bez śledzenia: obecny obszar oceniany po staremu, każde okno osobno.&#x0a;Tętno w nawiasie to ostatnia pewna wartość przy chwilowo słabym sygnale.&#x0a;Stabilny: przez jaką część pomiaru wariant miał pewny odczyt — nie mówi, czy odczyt był trafny.">
+                <StackPanel>
+                    <TextBlock Text="WARIANTY OBSZARU (PORÓWNANIE)" Style="{StaticResource Caption}" Margin="0,0,0,4" />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" MinWidth="58" />
+                            <ColumnDefinition Width="Auto" MinWidth="58" />
+                            <ColumnDefinition Width="Auto" MinWidth="68" />
+                            <ColumnDefinition Width="Auto" MinWidth="64" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Column="1" Text="Tętno" FontSize="11" TextAlignment="Right" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock Grid.Column="2" Text="SNR" FontSize="11" TextAlignment="Right" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock Grid.Column="3" Text="Stabilny" FontSize="11" TextAlignment="Right" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock Grid.Column="4" Text="Śr. SNR" FontSize="11" TextAlignment="Right" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock x:Name="VariantNamesText" Grid.Row="1" Grid.Column="0" FontSize="13" LineHeight="19"
+                                   LineStackingStrategy="BlockLineHeight" Margin="0,0,10,0"
+                                   Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock x:Name="VariantBpmText" Grid.Row="1" Grid.Column="1" FontSize="13" LineHeight="19"
+                                   LineStackingStrategy="BlockLineHeight" TextAlignment="Right" FontWeight="SemiBold" />
+                        <TextBlock x:Name="VariantSnrText" Grid.Row="1" Grid.Column="2" FontSize="13" LineHeight="19"
+                                   LineStackingStrategy="BlockLineHeight" TextAlignment="Right" />
+                        <TextBlock x:Name="VariantStableText" Grid.Row="1" Grid.Column="3" FontSize="13" LineHeight="19"
+                                   LineStackingStrategy="BlockLineHeight" TextAlignment="Right" />
+                        <TextBlock x:Name="VariantMeanText" Grid.Row="1" Grid.Column="4" FontSize="13" LineHeight="19"
+                                   LineStackingStrategy="BlockLineHeight" TextAlignment="Right" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </Grid>
+
         <!-- Panel wyników -->
-        <Border Grid.Row="0" Grid.RowSpan="2" Grid.Column="1" Margin="12,0,0,0"
+        <Border Grid.Row="0" Grid.RowSpan="3" Grid.Column="1" Margin="12,0,0,0"
                 Background="{StaticResource PanelBrush}" CornerRadius="10" Padding="20">
             <DockPanel>
                 <TextBlock DockPanel.Dock="Bottom" TextWrapping="Wrap" FontSize="11" Margin="0,12,0,0"
@@ -98,6 +157,10 @@
                     <CheckBox x:Name="RecordBox" IsChecked="True" Margin="0,12,0,0" FontSize="13"
                               Foreground="#E8EAED" Content="Zapisuj pomiar do pliku"
                               ToolTip="Zapisywane są tylko liczby (kolor skóry, tętno, jakość sygnału), bez obrazu z kamery." />
+                    <CheckBox x:Name="MaskBox" IsChecked="True" Margin="0,6,0,0" FontSize="13"
+                              Foreground="#E8EAED" Content="Pokaż mierzone piksele"
+                              Checked="OnMaskToggled" Unchecked="OnMaskToggled"
+                              ToolTip="Podświetla na zielono piksele, z których liczony jest średni kolor skóry. Tylko podgląd — nie wpływa na pomiar." />
                     <TextBlock Margin="0,6,0,0" FontSize="12">
                         <Hyperlink Click="OnOpenLogsClicked" Foreground="{StaticResource MutedBrush}">Otwórz folder zapisów</Hyperlink>
                     </TextBlock>

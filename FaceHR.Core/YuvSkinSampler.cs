@@ -28,7 +28,16 @@ public sealed class SkinTone
     public const int LumaLow = 40, LumaHigh = 250;
 
     /// <summary>Połowa szerokości zakresu wokół bieżącego odcienia.</summary>
-    private const double Range = 15;
+    public const double DefaultRange = 15;
+    private const double Range = DefaultRange;
+
+    /// <summary>
+    /// Zakres barwy uznawanej za skórę przy podanej połowie szerokości. Węższy zakres zostawia
+    /// tylko piksele najbliższe typowemu odcieniowi (bez oczu, brwi, zarostu, cieni).
+    /// </summary>
+    public (double CrLow, double CrHigh, double CbLow, double CbHigh) Limits(double range = DefaultRange) => IsKnown
+        ? (Math.Max(CrFloor, Cr - range), Cr + range, Cb - range, Math.Min(CbCeiling, Cb + range))
+        : (FixedCrLow, FixedCrHigh, FixedCbLow, FixedCbHigh);
 
     /// <summary>Skóra jest zawsze wyraźnie czerwieńsza od szarości (Cr = 128), a nie bardziej niebieska.</summary>
     private const double CrFloor = 130, CbCeiling = 135;
@@ -78,7 +87,9 @@ public sealed class SkinTone
 /// </summary>
 public static class YuvSkinSampler
 {
-    private const double MinSkinFraction = 0.3;
+    /// <summary>Domyślny najmniejszy udział skóry w obszarze, przy którym liczy się średnia z samej skóry.</summary>
+    public const double DefaultMinSkinFraction = 0.3;
+    private const double MinSkinFraction = DefaultMinSkinFraction;
 
     /// <param name="yPlane">Płaszczyzna jasności.</param>
     /// <param name="yRowStride">Liczba bajtów na wiersz płaszczyzny jasności.</param>
@@ -95,6 +106,12 @@ public static class YuvSkinSampler
     /// </param>
     /// <param name="color">Średni kolor przeliczony na RGB.</param>
     /// <param name="skinFraction">Udział próbek uznanych za skórę (0..1).</param>
+    /// <param name="minSkinFraction">Najmniejszy udział skóry, przy którym liczy się średnia z samej skóry.</param>
+    /// <param name="toneRange">Połowa szerokości zakresu barwy wokół bieżącego odcienia skóry.</param>
+    /// <param name="lumaBand">
+    /// Dopuszczalne odchylenie jasności próbki od średniej jasności skóry w obszarze (0,25 = ±25%);
+    /// 0 wyłącza to ograniczenie.
+    /// </param>
     public static bool TrySample(
         ReadOnlySpan<byte> yPlane,
         int yRowStride,
@@ -109,7 +126,10 @@ public static class YuvSkinSampler
         out (double R, double G, double B) color,
         out double skinFraction,
         SkinTone? tone = null,
-        bool adapt = true)
+        bool adapt = true,
+        double minSkinFraction = MinSkinFraction,
+        double toneRange = SkinTone.DefaultRange,
+        double lumaBand = 0)
     {
         color = default;
         skinFraction = 0;
@@ -140,10 +160,21 @@ public static class YuvSkinSampler
             }
         }
 
+        var limits = tone?.Limits(toneRange)
+            ?? (SkinTone.FixedCrLow, SkinTone.FixedCrHigh, SkinTone.FixedCbLow, SkinTone.FixedCbHigh);
         Sums sums = Accumulate(
             yPlane, yRowStride, uPlane, vPlane, uvRowStride, uvPixelStride, region,
-            tone?.CrLow ?? SkinTone.FixedCrLow, tone?.CrHigh ?? SkinTone.FixedCrHigh,
-            tone?.CbLow ?? SkinTone.FixedCbLow, tone?.CbHigh ?? SkinTone.FixedCbHigh);
+            limits.CrLow, limits.CrHigh, limits.CbLow, limits.CbHigh);
+        if (lumaBand > 0 && sums.Skin > 0)
+        {
+            // Drugi przebieg: z pikseli w barwie skóry zostają te o jasności zbliżonej do ich średniej.
+            double meanLuma4 = (double)sums.SkinY / sums.Skin;
+            sums = Accumulate(
+                yPlane, yRowStride, uPlane, vPlane, uvRowStride, uvPixelStride, region,
+                limits.CrLow, limits.CrHigh, limits.CbLow, limits.CbHigh,
+                Math.Max(4 * SkinTone.LumaLow, meanLuma4 * (1 - lumaBand)),
+                Math.Min(4 * SkinTone.LumaHigh, meanLuma4 * (1 + lumaBand)));
+        }
         if (sums.All == 0) return false;
 
         skinFraction = (double)sums.Skin / sums.All;
@@ -157,7 +188,7 @@ public static class YuvSkinSampler
                 tone.Reset();
         }
 
-        if (skinFraction >= MinSkinFraction)
+        if (sums.Skin > 0 && skinFraction >= minSkinFraction)
         {
             color = ToRgb(sums.SkinY / (4.0 * sums.Skin), (double)sums.SkinU / sums.Skin, (double)sums.SkinV / sums.Skin);
             return true;
@@ -176,7 +207,8 @@ public static class YuvSkinSampler
         ReadOnlySpan<byte> yPlane, int yRowStride,
         ReadOnlySpan<byte> uPlane, ReadOnlySpan<byte> vPlane, int uvRowStride, int uvPixelStride,
         PixelRect region,
-        double crLow, double crHigh, double cbLow, double cbHigh)
+        double crLow, double crHigh, double cbLow, double cbHigh,
+        double lumaLow4 = 4 * SkinTone.LumaLow, double lumaHigh4 = 4 * SkinTone.LumaHigh)
     {
         int cxStart = (region.Left + 1) / 2, cxEnd = region.Right / 2;
         int cyStart = (region.Top + 1) / 2, cyEnd = region.Bottom / 2;
@@ -202,7 +234,7 @@ public static class YuvSkinSampler
                 allV += v;
                 all++;
 
-                if (y4 >= 4 * SkinTone.LumaLow && y4 <= 4 * SkinTone.LumaHigh &&
+                if (y4 >= lumaLow4 && y4 <= lumaHigh4 &&
                     v >= crLow && v <= crHigh && u >= cbLow && u <= cbHigh)
                 {
                     skinY += y4;

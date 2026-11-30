@@ -32,7 +32,32 @@ public sealed record FrameStatus(
     (double R, double G, double B)?[]? Zones,
     double? BreathsPerMinute = null,
     RespirationResult? Respiration = null,
-    FrameDiagnostics? Diagnostics = null);
+    FrameDiagnostics? Diagnostics = null,
+    IReadOnlyList<VariantReading>? Variants = null,
+    RidgeReading? Ridge = null,
+    MeasurementHint Hint = MeasurementHint.None);
+
+/// <summary>
+/// Tętno policzone tym samym algorytmem z innego wariantu obszaru pomiaru — do porównania
+/// na żywo, który wariant radzi sobie najlepiej. Nie wpływa na pokazywany wynik.
+/// </summary>
+/// <param name="Name">Nazwa wariantu.</param>
+/// <param name="State">Stan pomiaru tego wariantu.</param>
+/// <param name="Bpm">Tętno, które pokazałaby aplikacja, gdyby mierzyła tym wariantem.</param>
+/// <param name="Pulse">Ostatnia surowa estymacja wariantu.</param>
+/// <param name="StableShare">Przez jaką część dotychczasowego pomiaru wariant miał stabilny odczyt (0..1).</param>
+/// <param name="MeanSnrDb">Średni SNR wariantu od początku pomiaru.</param>
+/// <param name="Coverage">Jaka część obszaru weszła do średniej (dla wariantów z własną maską skóry).</param>
+/// <param name="RidgeStrength">Siła ścieżki tętna (tylko pierwszy wariant, z którego pochodzi wynik); próg pokazywania to 5,5.</param>
+public sealed record VariantReading(
+    string Name,
+    MeasurementState State,
+    double? Bpm,
+    PulseResult? Pulse,
+    double StableShare,
+    double? MeanSnrDb,
+    double? Coverage = null,
+    double? RidgeStrength = null);
 
 /// <summary>Parametry pomocnicze pokazywane w panelu diagnostyki; nie wpływają na wynik.</summary>
 /// <param name="ReadingSpread">Rozrzut pięciu ostatnich surowych odczytów (/min).</param>
@@ -56,6 +81,10 @@ public sealed class PulsePipeline : IDisposable
 {
     private static readonly Scalar ActiveColor = new(110, 220, 80);
     private static readonly Scalar IdleColor = new(60, 170, 250);
+    private const double TintStrength = 0.35;
+
+    private readonly Mat _measuredMask = new();
+    private readonly Mat _tinted = new();
 
     private readonly FaceTracker? _tracker;
     private readonly SkinSampler _sampler = new();
@@ -64,9 +93,39 @@ public sealed class PulsePipeline : IDisposable
 
     // Diagnostyka: osobne estymatory dla czoła i policzków oraz historia położenia twarzy z ostatniej sekundy.
     private readonly PulseEstimator[] _zoneEstimators =
-        Enumerable.Range(0, FaceZones.Count).Select(_ => new PulseEstimator()).ToArray();
+        Enumerable.Range(0, FaceZones.SeparateZoneCount).Select(_ => new PulseEstimator()).ToArray();
     private readonly Queue<(double Time, double X, double Y, double Width)> _positions = new();
     private int _zonesAgreeing, _zonesMeasured;
+
+    // Warianty obszaru pomiaru liczone równolegle, każdy pełnym torem (estymacja + śledzenie tętna).
+    private static readonly (string Name, int Zone)[] ZoneVariants =
+    [
+        ("Szeroki", FaceZones.Wide),
+        ("Otoczenie", FaceZones.Around),
+        ("Ścisła maska", FaceZones.Tight),
+        ("Ścisła maska 1/4", FaceZones.Coarse),
+        ("Punkty twarzy", FaceZones.Anchored),
+    ];
+
+    /// <summary>Nazwy wariantów w kolejności, w jakiej trafiają do <see cref="FrameStatus.Variants"/>.</summary>
+    public static readonly IReadOnlyList<string> VariantNames =
+        ["Obecny", .. ZoneVariants.Select(v => v.Name), "Bez śledzenia"];
+
+    private readonly MeasurementSession[] _variantSessions =
+        ZoneVariants.Select(_ => new MeasurementSession(measureRespiration: false)).ToArray();
+    private readonly SessionStatus?[] _variantStatus = new SessionStatus?[ZoneVariants.Length];
+    private readonly double?[] _zoneCoverage = new double?[FaceZones.Count];
+
+    // „Bez śledzenia”: ten sam obszar co „Obecny”, ale każde okno oceniane osobno, jak przed
+    // wprowadzeniem śledzenia tętna — żeby było widać, co ono zmienia.
+    private readonly MeasurementSession _plainSession = new(measureRespiration: false, trackRidge: false);
+    private SessionStatus? _plainStatus;
+
+    private readonly int[] _variantStable = new int[VariantNames.Count];
+    private readonly int[] _variantSnrCount = new int[VariantNames.Count];
+    private readonly double[] _variantSnrSum = new double[VariantNames.Count];
+    private int _variantTicks;
+    private IReadOnlyList<VariantReading>? _variants;
 
     /// <param name="faceModelPath">
     /// Ścieżka do modelu YuNet. Null włącza tryb bez wykrywania twarzy:
@@ -81,7 +140,9 @@ public sealed class PulsePipeline : IDisposable
 
     /// <summary>Przetwarza klatkę BGR; opcjonalnie rysuje na niej mierzony obszar.</summary>
     /// <param name="time">Rosnący znacznik czasu klatki w sekundach.</param>
-    public FrameStatus Process(Mat frame, double time, bool drawOverlay = true)
+    /// <param name="drawOverlay">Czy narysować ramkę mierzonego obszaru.</param>
+    /// <param name="showMask">Czy podświetlić piksele, które weszły do średniego koloru.</param>
+    public FrameStatus Process(Mat frame, double time, bool drawOverlay = true, bool showMask = false)
     {
         // Bez modelu twarzy rolę prostokąta twarzy pełni stała ramka na środku kadru.
         Rect? face = _tracker is null ? GuideRegion(frame.Width, frame.Height) : _tracker.Locate(frame);
@@ -100,7 +161,13 @@ public sealed class PulsePipeline : IDisposable
             _skinTone.Reset();
         }
 
-        (double R, double G, double B)?[]? zones = face is { } box ? SampleZones(frame, box) : null;
+        // Maskę trzeba zapamiętać teraz: pomiar stref poniżej korzysta z tego samego próbnika i ją nadpisze.
+        bool maskUsed = sample is not null && _sampler.LastUsedMask;
+        if (showMask && maskUsed) _sampler.CopyLastMask(_measuredMask);
+
+        // Obszar zaczepiony o punkty twarzy; bez modelu twarzy punktów nie ma, więc pokrywa się z głównym.
+        Rect? anchored = _tracker is null ? region : _tracker.AnchoredRegion();
+        (double R, double G, double B)?[]? zones = face is { } box ? SampleZones(frame, box, anchored) : null;
 
         // Położenie twarzy przydaje się pomiarowi oddechu (głowa lekko porusza się w jego rytm).
         (double CenterY, double Width)? position = region is { } placed
@@ -108,7 +175,9 @@ public sealed class PulsePipeline : IDisposable
             : null;
         SessionStatus status = _session.Process(time, sample, position);
 
-        // Rysowanie dopiero po pomiarze, żeby ramka nie wpływała na średni kolor.
+        // Rysowanie dopiero po wszystkich pomiarach, żeby nie wpływało na średni kolor.
+        if (showMask && sample is not null && region is { } measured)
+            TintMeasuredPixels(frame, measured, maskUsed);
         if (drawOverlay && region is { } shown)
             Cv2.Rectangle(frame, shown, sample is not null ? ActiveColor : IdleColor, 2, LineTypes.AntiAlias);
 
@@ -116,11 +185,99 @@ public sealed class PulsePipeline : IDisposable
             status.ReadingSpread, status.RecentRange,
             UpdateZoneAgreement(time, zones, status), _zonesMeasured,
             UpdateMotion(time, region));
+        IReadOnlyList<VariantReading>? variants = UpdateVariants(time, sample, zones, status);
+
+        // Podpowiedź, co poprawić: ze stałej ramki (bez modelu twarzy) wielkości twarzy nie znamy.
+        MeasurementHint hint = sample is { } measuredColor
+            ? MeasurementHints.Pick(
+                status.Fps,
+                MeasurementHints.Brightness(measuredColor),
+                _tracker is not null && face is { } faceBox ? faceBox.Width / (double)frame.Width : null,
+                diagnostics.Motion)
+            : MeasurementHint.None;
 
         return new FrameStatus(
             status.State, status.Bpm, status.Pulse, status.SecondsToFirstReading, status.Fps,
             skinFraction, TracksFace, time, sample, region, status.EstimateUpdated, status.EstimateAccepted, zones,
-            status.BreathsPerMinute, status.Respiration, diagnostics);
+            status.BreathsPerMinute, status.Respiration, diagnostics, variants, status.Ridge, hint);
+    }
+
+    /// <summary>Podsumowanie dotychczasowego pomiaru (czas, tętno średnie i skrajne, udział pewnych odczytów).</summary>
+    public SessionSummary Summary => _session.Summary;
+
+    /// <summary>
+    /// Prowadzi pomiar każdym wariantem obszaru i — razem z główną estymacją, co pół sekundy —
+    /// odświeża ich zestawienie.
+    /// </summary>
+    private IReadOnlyList<VariantReading>? UpdateVariants(
+        double time, (double R, double G, double B)? sample, (double R, double G, double B)?[]? zones,
+        SessionStatus status)
+    {
+        _plainStatus = _plainSession.Process(time, sample);
+        for (int i = 0; i < ZoneVariants.Length; i++)
+        {
+            int zone = ZoneVariants[i].Zone;
+            _variantStatus[i] = _variantSessions[i].Process(time, zones is not null && zone < zones.Length ? zones[zone] : null);
+        }
+
+        if (!status.EstimateUpdated) return _variants;
+
+        var readings = new (MeasurementState State, double? Bpm, PulseResult? Pulse, double? Coverage)[VariantNames.Count];
+        readings[0] = (status.State, status.Bpm, status.Pulse, null);
+        for (int i = 0; i < ZoneVariants.Length; i++)
+        {
+            SessionStatus variant = _variantStatus[i]!;
+            double? coverage = FaceZones.IsSkinOnly(ZoneVariants[i].Zone) ? _zoneCoverage[ZoneVariants[i].Zone] : null;
+            readings[i + 1] = (variant.State, variant.Bpm, variant.Pulse, zones is null ? null : coverage);
+        }
+
+        SessionStatus plain = _plainStatus!;
+        readings[^1] = (plain.State, plain.Bpm, plain.Pulse, null);
+
+        // Zestawienie liczy się od chwili, gdy główny pomiar ma pierwszą estymację — wszystkie
+        // warianty dostają klatki z tych samych chwil, więc startują równo.
+        bool counted = status.State != MeasurementState.NoFace && status.Pulse is not null;
+        if (counted) _variantTicks++;
+
+        var result = new VariantReading[readings.Length];
+        for (int i = 0; i < readings.Length; i++)
+        {
+            var r = readings[i];
+            if (counted)
+            {
+                if (r.State == MeasurementState.Measuring) _variantStable[i]++;
+                if (r.State != MeasurementState.NoFace && r.Pulse is { } pulse)
+                {
+                    _variantSnrSum[i] += pulse.SnrDb;
+                    _variantSnrCount[i]++;
+                }
+            }
+            result[i] = new VariantReading(
+                VariantNames[i], r.State, r.Bpm, r.Pulse,
+                _variantTicks == 0 ? 0 : _variantStable[i] / (double)_variantTicks,
+                _variantSnrCount[i] == 0 ? null : _variantSnrSum[i] / _variantSnrCount[i],
+                r.Coverage,
+                i == 0 && status.State != MeasurementState.NoFace ? status.Ridge?.Strength : null);
+        }
+        return _variants = result;
+    }
+
+    /// <summary>
+    /// Podświetla na zielono piksele, z których policzono średni kolor: te z maski skóry,
+    /// a gdy maska nie była użyta (za mało skóry) — cały obszar.
+    /// </summary>
+    private void TintMeasuredPixels(Mat frame, Rect region, bool maskUsed)
+    {
+        region &= new Rect(0, 0, frame.Width, frame.Height);
+        if (region.Width <= 0 || region.Height <= 0) return;
+
+        using var view = new Mat(frame, region);
+        using var color = new Mat(view.Size(), view.Type(), ActiveColor);
+        Cv2.AddWeighted(view, 1 - TintStrength, color, TintStrength, 0, _tinted);
+        if (maskUsed && _measuredMask.Size() == view.Size())
+            _tinted.CopyTo(view, _measuredMask);
+        else
+            _tinted.CopyTo(view);
     }
 
     /// <summary>
@@ -170,16 +327,32 @@ public sealed class PulsePipeline : IDisposable
         return Math.Max(resize, Math.Max(shiftX, shiftY));
     }
 
-    /// <summary>Średni kolor czoła i policzków — tylko do zapisu, nie wpływa na pokazywany wynik.</summary>
-    private (double R, double G, double B)?[] SampleZones(Mat frame, Rect face)
+    /// <summary>
+    /// Średni kolor czoła, policzków i dwóch większych obszarów porównawczych — do zapisu
+    /// i diagnostyki, nie wpływa na pokazywany wynik.
+    /// </summary>
+    private (double R, double G, double B)?[] SampleZones(Mat frame, Rect face, Rect? anchored)
     {
         PixelRect[] parts = FaceZones.Split(new PixelRect(face.X, face.Y, face.X + face.Width, face.Y + face.Height));
-        var zones = new (double R, double G, double B)?[parts.Length];
-        for (int i = 0; i < parts.Length; i++)
+        var zones = new (double R, double G, double B)?[FaceZones.Count];
+        for (int i = 0; i < zones.Length; i++)
         {
-            var zone = new Rect(parts[i].Left, parts[i].Top, parts[i].Width, parts[i].Height);
-            if (_sampler.TrySample(frame, zone, requireSkin: false, out Scalar mean, out _, _skinTone, adapt: false))
+            Rect zone;
+            if (i < parts.Length) zone = new Rect(parts[i].Left, parts[i].Top, parts[i].Width, parts[i].Height);
+            else if (i == FaceZones.Anchored && anchored is { } fromLandmarks) zone = fromLandmarks;
+            else continue;
+            // Obszar wychodzący poza twarz liczy się tylko z pikseli w odcieniu skóry — nigdy z tła.
+            bool skinOnly = FaceZones.IsSkinOnly(i);
+            _zoneCoverage[i] = null;
+            if (_sampler.TrySample(frame, zone, requireSkin: skinOnly, out Scalar mean, out double fraction, _skinTone,
+                    adapt: false,
+                    minSkinFraction: skinOnly ? FaceZones.SkinOnlyMinFraction : SkinSampler.DefaultMinSkinFraction,
+                    toneRange: FaceZones.ToneRange(i), lumaBand: FaceZones.LumaBand(i),
+                    maskScale: FaceZones.MaskScale(i)))
+            {
                 zones[i] = (mean.Val2, mean.Val1, mean.Val0);
+                _zoneCoverage[i] = fraction;
+            }
         }
         return zones;
     }
@@ -203,5 +376,7 @@ public sealed class PulsePipeline : IDisposable
     {
         _tracker?.Dispose();
         _sampler.Dispose();
+        _measuredMask.Dispose();
+        _tinted.Dispose();
     }
 }

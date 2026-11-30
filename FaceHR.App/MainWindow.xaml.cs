@@ -25,6 +25,16 @@ public partial class MainWindow : Window
     private PulseResult? _shownPulse;
     private int _framePending;
 
+    // Historia do wykresu tętna: punkt co pół sekundy, ostatnie 5 minut.
+    private const double TrendSeconds = 300;
+    private const double TrendInterval = 0.5;
+    private readonly List<TrendPoint> _trend = [];
+
+    /// <param name="Bpm">Pokazywane tętno albo null, gdy nie było odczytu.</param>
+    /// <param name="Stable">Czy odczyt był w tej chwili pewny (false = podtrzymana ostatnia wartość).</param>
+    /// <param name="Quality">Jakość sygnału 0..1.</param>
+    private readonly record struct TrendPoint(double Time, double? Bpm, bool Stable, double Quality);
+
     public MainWindow()
     {
         InitializeComponent();
@@ -34,6 +44,7 @@ public partial class MainWindow : Window
         ResetReadings();
 
         _worker = new CaptureWorker(System.IO.File.Exists(FaceModelPath) ? FaceModelPath : null);
+        _worker.ShowMask = MaskBox.IsChecked == true;
         _worker.FrameProcessed += OnFrameProcessed;
         _worker.Stopped += error => Dispatcher.BeginInvoke(() => OnWorkerStopped(error));
     }
@@ -48,12 +59,21 @@ public partial class MainWindow : Window
         }
 
         ResetReadings();
+        // Wykres z poprzedniego pomiaru zostaje na ekranie po Stop; znika dopiero przy nowym Start.
+        _trend.Clear();
+        DrawTrend();
         StatusText.Text = "Uruchamiam kamerę…";
         VideoPlaceholder.Text = "Uruchamiam kamerę…";
         StartButton.Content = "Stop";
         CameraBox.IsEnabled = false;
         RecordBox.IsEnabled = false;
         _worker.Start(CameraBox.SelectedIndex, RecordBox.IsChecked == true ? LogDirectory : null);
+    }
+
+    private void OnMaskToggled(object sender, RoutedEventArgs e)
+    {
+        // Zdarzenie przychodzi też podczas tworzenia okna, zanim powstanie wątek kamery.
+        if (_worker is not null) _worker.ShowMask = MaskBox.IsChecked == true;
     }
 
     private void OnOpenLogsClicked(object sender, RoutedEventArgs e)
@@ -141,14 +161,21 @@ public partial class MainWindow : Window
                 : "Ustaw twarz w ramce na środku obrazu.",
             MeasurementState.Collecting =>
                 $"Zbieram dane… jeszcze ok. {Math.Ceiling(status.SecondsToFirstReading):0} s. Nie ruszaj się.",
-            MeasurementState.WeakSignal =>
-                "Sygnał jest za słaby. Siedź nieruchomo i zadbaj o równe, jasne światło na twarzy.",
-            _ => "Pomiar stabilny.",
+            // Przy słabym sygnale konkretna przyczyna, jeśli da się ją wskazać; inaczej rada ogólna.
+            MeasurementState.WeakSignal => status.Hint == MeasurementHint.None
+                ? "Sygnał jest za słaby. Siedź nieruchomo i zadbaj o równe, jasne światło na twarzy."
+                : "Sygnał jest za słaby. " + MeasurementHints.Text(status.Hint),
+            // Przy stabilnym pomiarze ostrzegamy tylko o trwałych warunkach, nie o chwilowym ruchu.
+            _ => status.Hint is MeasurementHint.None or MeasurementHint.Moving
+                ? "Pomiar stabilny."
+                : "Pomiar stabilny. " + MeasurementHints.Text(status.Hint),
         };
 
         var details = new List<string> { $"{status.Fps:0} kl./s" };
         if (status.Pulse is { } pulse) details.Add($"okno {pulse.WindowSeconds:0} s");
         ShowDiagnostics(status);
+        ShowVariants(status.Variants);
+        AddTrendPoint(status);
         if (!status.TracksFace) details.Add("bez modelu twarzy");
         if (_worker.RecordingPath is not null) details.Add("zapis włączony");
         if (status.Fps is > 0 and < 20) details.Add("mało klatek — pomiar może być niedokładny");
@@ -172,7 +199,7 @@ public partial class MainWindow : Window
 
         string[] lines =
         [
-            pulse is null ? none : string.Format(culture, "{0:+0.0;-0.0} / {1:0.0} dB", pulse.SnrDb, pulse.ThresholdDb),
+            pulse is null ? none : string.Format(culture, "{0:+0.0;-0.0;0.0} / {1:0.0} dB", pulse.SnrDb, pulse.ThresholdDb),
             pulse is null || d?.ReadingSpread is not { } spread ? none : string.Format(culture, "±{0:0.0} /min", spread),
             pulse is null || d?.RecentRange is not { } range ? none : string.Format(culture, "{0:0} /min", range),
             pulse is null || d is null || d.ZonesMeasured == 0 ? none : $"{d.ZonesAgreeing} z {d.ZonesMeasured}",
@@ -182,6 +209,135 @@ public partial class MainWindow : Window
         ];
         DiagnosticsText.Text = string.Join(Environment.NewLine, lines);
     }
+
+    /// <summary>Wypełnia tabelę wariantów obszaru; null czyści ją do stanu sprzed pomiaru.</summary>
+    private void ShowVariants(IReadOnlyList<VariantReading>? variants)
+    {
+        const string none = "—";
+        var culture = CultureInfo.GetCultureInfo("pl-PL");
+        int count = PulsePipeline.VariantNames.Count;
+        var names = new string[count];
+        var bpm = new string[count];
+        var snr = new string[count];
+        var stable = new string[count];
+        var mean = new string[count];
+
+        for (int i = 0; i < count; i++)
+        {
+            VariantReading? v = variants is not null && i < variants.Count ? variants[i] : null;
+            names[i] = v?.Coverage is { } coverage
+                ? string.Format(culture, "{0} ({1:0}%)", PulsePipeline.VariantNames[i], 100 * coverage)
+                : v?.RidgeStrength is { } strength
+                    ? string.Format(culture, "{0} (siła {1:0.0})", PulsePipeline.VariantNames[i], strength)
+                    : PulsePipeline.VariantNames[i];
+
+            bool present = v is not null && v.State != MeasurementState.NoFace;
+            // Tętno w nawiasie: ostatnia pewna wartość, gdy bieżący odczyt wariantu nie jest pewny.
+            bpm[i] = !present || v!.Bpm is not { } value ? none
+                : v.State == MeasurementState.Measuring ? Math.Round(value).ToString("0", culture)
+                : $"({Math.Round(value).ToString("0", culture)})";
+            snr[i] = present && v!.Pulse is { } pulse ? string.Format(culture, "{0:+0.0;-0.0;0.0}", pulse.SnrDb) : none;
+            stable[i] = v is null ? none : string.Format(culture, "{0:0}%", 100 * v.StableShare);
+            mean[i] = v?.MeanSnrDb is { } average ? string.Format(culture, "{0:+0.0;-0.0;0.0}", average) : none;
+        }
+
+        VariantNamesText.Text = string.Join(Environment.NewLine, names);
+        VariantBpmText.Text = string.Join(Environment.NewLine, bpm);
+        VariantSnrText.Text = string.Join(Environment.NewLine, snr);
+        VariantStableText.Text = string.Join(Environment.NewLine, stable);
+        VariantMeanText.Text = string.Join(Environment.NewLine, mean);
+    }
+
+    /// <summary>Dopisuje do historii punkt co pół sekundy i odświeża wykres tętna.</summary>
+    private void AddTrendPoint(FrameStatus status)
+    {
+        if (_trend.Count > 0 && status.Time - _trend[^1].Time < TrendInterval) return;
+
+        bool present = status.State != MeasurementState.NoFace;
+        _trend.Add(new TrendPoint(
+            status.Time,
+            present ? status.Bpm : null,
+            status.State == MeasurementState.Measuring,
+            present ? status.Pulse?.Quality ?? 0 : 0));
+        _trend.RemoveAll(p => p.Time < status.Time - TrendSeconds);
+        DrawTrend();
+    }
+
+    /// <summary>
+    /// Rysuje tętno z ostatnich 5 minut (prawa krawędź = teraz) i, słabo widoczną,
+    /// jakość sygnału w skali od dołu do góry wykresu.
+    /// </summary>
+    private void DrawTrend()
+    {
+        TrendCanvas.Children.Clear();
+        double width = TrendCanvas.ActualWidth, height = TrendCanvas.ActualHeight;
+        if (_trend.Count == 0 || width < 80 || height < 30) return;
+
+        const double labelWidth = 28;
+        double plotWidth = width - labelWidth;
+        double end = _trend[^1].Time;
+        double X(double time) => labelWidth + (1 - (end - time) / TrendSeconds) * plotWidth;
+
+        // Skala pionowa dopasowana do widocznych odczytów, w pełnych dziesiątkach i nie węższa niż 30/min.
+        (double low, double high) = TrendAxis.Range(_trend.Where(p => p.Bpm is not null).Select(p => p.Bpm!.Value));
+        double Y(double bpm) => height - 2 - (bpm - low) / (high - low) * (height - 4);
+
+        var muted = (Brush)FindResource("MutedBrush");
+        var accent = (Brush)FindResource("AccentBrush");
+        double step = high - low > 60 ? 20 : 10;
+        for (double bpm = low; bpm <= high + 0.01; bpm += step)
+        {
+            double y = Y(bpm);
+            TrendCanvas.Children.Add(new System.Windows.Shapes.Line
+            {
+                X1 = labelWidth, X2 = width, Y1 = y, Y2 = y, Stroke = muted, StrokeThickness = 1, Opacity = 0.18,
+            });
+            var label = new System.Windows.Controls.TextBlock
+            {
+                Text = bpm.ToString("0", CultureInfo.InvariantCulture), FontSize = 10, Foreground = muted,
+            };
+            System.Windows.Controls.Canvas.SetLeft(label, 0);
+            System.Windows.Controls.Canvas.SetTop(label, Math.Clamp(y - 7, 0, height - 13));
+            TrendCanvas.Children.Add(label);
+        }
+
+        // Jakość sygnału: pod spodem i słabo widoczna, żeby nie konkurowała z tętnem.
+        var quality = new PointCollection(_trend.Count);
+        foreach (TrendPoint p in _trend)
+            quality.Add(new System.Windows.Point(X(p.Time), height - 1 - Math.Clamp(p.Quality, 0, 1) * (height - 2)));
+        TrendCanvas.Children.Add(new System.Windows.Shapes.Polyline
+        {
+            Points = quality, Stroke = new SolidColorBrush(Color.FromRgb(0x5B, 0xD6, 0x7A)),
+            StrokeThickness = 1.5, StrokeLineJoin = PenLineJoin.Round, Opacity = 0.35,
+        });
+
+        // Tętno: pewne odczyty grubszą linią, podtrzymana wartość cieńszą; brak odczytu przerywa linię.
+        var stable = new StreamGeometry();
+        var held = new StreamGeometry();
+        using (StreamGeometryContext stableContext = stable.Open())
+        using (StreamGeometryContext heldContext = held.Open())
+        {
+            for (int i = 1; i < _trend.Count; i++)
+            {
+                TrendPoint a = _trend[i - 1], b = _trend[i];
+                if (a.Bpm is not { } from || b.Bpm is not { } to || b.Time - a.Time > 3 * TrendInterval) continue;
+                StreamGeometryContext context = a.Stable && b.Stable ? stableContext : heldContext;
+                context.BeginFigure(new System.Windows.Point(X(a.Time), Y(from)), isFilled: false, isClosed: false);
+                context.LineTo(new System.Windows.Point(X(b.Time), Y(to)), isStroked: true, isSmoothJoin: true);
+            }
+        }
+        TrendCanvas.Children.Add(new System.Windows.Shapes.Path
+        {
+            Data = held, Stroke = accent, StrokeThickness = 1, Opacity = 0.55,
+        });
+        TrendCanvas.Children.Add(new System.Windows.Shapes.Path
+        {
+            Data = stable, Stroke = accent, StrokeThickness = 2,
+            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+        });
+    }
+
+    private void OnTrendCanvasSizeChanged(object sender, SizeChangedEventArgs e) => DrawTrend();
 
     private void DrawWaveform()
     {
@@ -221,10 +377,13 @@ public partial class MainWindow : Window
         _bitmap = null;
         VideoPlaceholder.Text = "Kamera wyłączona";
         VideoPlaceholder.Visibility = Visibility.Visible;
+        // Po zwykłym zakończeniu: podsumowanie pomiaru i, jeśli był zapis, nazwa pliku.
+        string? summary = _worker.LastSummary is { DurationSeconds: >= 1 } done ? done.Describe() : null;
+        string? saved = _worker.RecordingPath is { } path ? $"Zapisano: {System.IO.Path.GetFileName(path)}" : null;
         StatusText.Text = error
-            ?? (_worker.RecordingPath is { } path
-                ? $"Pomiar zapisany: {System.IO.Path.GetFileName(path)}"
-                : IdleMessage);
+            ?? (summary is null && saved is null
+                ? IdleMessage
+                : string.Join(" ", new[] { summary, saved }.Where(part => part is not null)));
         StartButton.Content = "Start";
         StartButton.IsEnabled = true;
         CameraBox.IsEnabled = true;
@@ -239,6 +398,7 @@ public partial class MainWindow : Window
         QualityBar.Value = 0;
         DetailsText.Text = "";
         DiagnosticsText.Text = string.Join(Environment.NewLine, Enumerable.Repeat("—", 7));
+        ShowVariants(null);
         _shownPulse = null;
         DrawWaveform();
     }

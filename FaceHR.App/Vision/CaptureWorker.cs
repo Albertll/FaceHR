@@ -29,8 +29,22 @@ public sealed class CaptureWorker : IDisposable
 
     public bool IsRunning => _thread is { IsAlive: true };
 
+    /// <summary>Czy podświetlać w podglądzie piksele wchodzące do pomiaru; można zmieniać w trakcie.</summary>
+    public bool ShowMask
+    {
+        get => _showMask;
+        set => _showMask = value;
+    }
+
+    private volatile bool _showMask;
+
     /// <summary>Plik próbek bieżącego lub ostatniego pomiaru; null, gdy zapis był wyłączony.</summary>
     public string? RecordingPath => _recordingPath;
+
+    /// <summary>Podsumowanie ostatniego zakończonego pomiaru; null, zanim jakikolwiek się skończył.</summary>
+    public SessionSummary? LastSummary => _lastSummary;
+
+    private volatile SessionSummary? _lastSummary;
 
     /// <param name="cameraIndex">Numer kamery w systemie.</param>
     /// <param name="logDirectory">Folder na zapis pomiaru albo null, żeby nie zapisywać.</param>
@@ -39,6 +53,7 @@ public sealed class CaptureWorker : IDisposable
         if (IsRunning) return;
 
         _recordingPath = null;
+        _lastSummary = null;
         _cancellation?.Dispose();
         _cancellation = new CancellationTokenSource();
         CancellationToken token = _cancellation.Token;
@@ -105,9 +120,24 @@ public sealed class CaptureWorker : IDisposable
 
                     // Odbicie lustrzane: obraz zachowuje się jak lustro, pomiar na tym nie traci.
                     Cv2.Flip(frame, frame, FlipMode.Y);
-                    FrameStatus status = pipeline.Process(frame, time);
+                    FrameStatus status = pipeline.Process(frame, time, drawOverlay: true, showMask: _showMask);
                     if (recorder is not null) Record(recorder, status);
                     FrameProcessed?.Invoke(frame, status);
+                }
+
+                // Pomiar zakończony przyciskiem Stop: podsumowanie dla okna i do pliku obok zapisu.
+                SessionSummary summary = pipeline.Summary;
+                _lastSummary = summary;
+                if (recorder is not null && summary.DurationSeconds > 0)
+                {
+                    try
+                    {
+                        recorder.WriteSummary(summary);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Brak pliku podsumowania nie może zepsuć zakończenia pomiaru.
+                    }
                 }
             }
         }
@@ -134,7 +164,7 @@ public sealed class CaptureWorker : IDisposable
         {
             recorder.WriteEstimate(
                 status.Time, status.State.ToString(), status.Pulse, status.EstimateAccepted, status.Bpm, status.Fps,
-                status.BreathsPerMinute, status.Respiration);
+                status.BreathsPerMinute, status.Respiration, status.Ridge);
         }
     }
 

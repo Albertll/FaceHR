@@ -22,11 +22,13 @@ internal enum AnalysisMode
 /// <param name="SkinFraction">Udział skóry w mierzonym obszarze.</param>
 /// <param name="RecordingFile">Nazwa pliku bieżącego zapisu albo null.</param>
 /// <param name="FrameColor">Średni kolor środka kadru w trybie „Palec” (także gdy palca nie ma).</param>
+/// <param name="Hint">Podpowiedź, co poprawić w pomiarze z twarzy.</param>
 internal sealed record FrameReport(
     SessionStatus Status,
     double SkinFraction,
     string? RecordingFile,
-    (double R, double G, double B)? FrameColor = null);
+    (double R, double G, double B)? FrameColor = null,
+    MeasurementHint Hint = MeasurementHint.None);
 
 /// <summary>
 /// Odbiera klatki z kamery (YUV 4:2:0), mierzy średni kolor skóry i przekazuje go do wspólnej
@@ -129,9 +131,12 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
             _resetRequested = false;
             _mode = _requestedMode;
             // Palec: sygnałem jest jasność jednego kanału, a pomiar oddechu nie ma zastosowania.
+            // Śledzenie tętna było strojone i sprawdzane tylko na twarzy, więc palec zostaje przy
+            // ocenie pojedynczych okien.
             _session = _mode == AnalysisMode.Finger
                 ? new MeasurementSession(
-                    new PulseEstimatorOptions { Source = PulseSignalSource.Contact }, measureRespiration: false)
+                    new PulseEstimatorOptions { Source = PulseSignalSource.Contact },
+                    measureRespiration: false, trackRidge: false)
                 : new MeasurementSession();
             lock (_faceLock)
             {
@@ -211,10 +216,16 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
             zones = new (double R, double G, double B)?[parts.Length];
             for (int i = 0; i < parts.Length; i++)
             {
+                // Maska na pomniejszonym obrazie jest na razie tylko w wersji na komputer — kolumna zostaje pusta.
+                if (FaceZones.MaskScale(i) > 1) continue;
                 PixelRect zone = ImageGeometry.UprightToBuffer(parts[i], rotation, width, height);
+                // Obszar wychodzący poza twarz liczy się tylko z pikseli w odcieniu skóry — nigdy z tła.
+                bool skinOnly = FaceZones.IsSkinOnly(i);
                 if (YuvSkinSampler.TrySample(
                         _y, yStride, _u, _v, uvStride, uvPixelStride,
-                        width, height, zone, requireSkin: false, out var zoneColor, out _, _skinTone, adapt: false))
+                        width, height, zone, requireSkin: skinOnly, out var zoneColor, out _, _skinTone, adapt: false,
+                        minSkinFraction: skinOnly ? FaceZones.SkinOnlyMinFraction : YuvSkinSampler.DefaultMinSkinFraction,
+                        toneRange: FaceZones.ToneRange(i), lumaBand: FaceZones.LumaBand(i)))
                 {
                     zones[i] = zoneColor;
                 }
@@ -228,7 +239,14 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
         {
             _lastState = status.State;
             string? file = _recorder is null ? null : Path.GetFileName(_recorder.SamplesPath);
-            _onReport(new FrameReport(status, skinFraction, file));
+
+            // Podpowiedź, co poprawić; szerokość twarzy odnosimy do szerokości obrazu ustawionego pionowo.
+            int uprightWidth = rotation % 180 == 0 ? width : height;
+            MeasurementHint hint = sample is { } measured && position is { } placed
+                ? MeasurementHints.Pick(
+                    status.Fps, MeasurementHints.Brightness(measured), placed.Width / uprightWidth, motion: null)
+                : MeasurementHint.None;
+            _onReport(new FrameReport(status, skinFraction, file, Hint: hint));
         }
     }
 
@@ -426,7 +444,7 @@ internal sealed class FrameAnalyzer : Java.Lang.Object, ImageAnalysis.IAnalyzer
             {
                 _recorder.WriteEstimate(
                     status.Time, status.State.ToString(), status.Pulse, status.EstimateAccepted, status.Bpm, status.Fps,
-                    status.BreathsPerMinute, status.Respiration);
+                    status.BreathsPerMinute, status.Respiration, status.Ridge);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

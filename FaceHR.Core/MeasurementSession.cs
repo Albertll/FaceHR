@@ -16,7 +16,7 @@ public enum MeasurementState
 }
 
 /// <param name="State">Stan pomiaru.</param>
-/// <param name="Bpm">Wygładzone tętno albo null, gdy brak wiarygodnego odczytu.</param>
+/// <param name="Bpm">Pokazywane tętno albo null, gdy brak wiarygodnego odczytu.</param>
 /// <param name="Pulse">Ostatnia surowa estymacja (przebieg, SNR).</param>
 /// <param name="SecondsToFirstReading">Ile sekund danych brakuje do pierwszego odczytu.</param>
 /// <param name="Fps">Zmierzona liczba klatek na sekundę.</param>
@@ -30,6 +30,10 @@ public enum MeasurementState
 /// O ile zmieniło się surowe tętno w ciągu ostatnich 12 s (największe minus najmniejsze, /min).
 /// Duża wartość tłumaczy niższy SNR: pik w widmie rozmywa się, gdy tętno nie stoi w miejscu.
 /// </param>
+/// <param name="Ridge">
+/// Ostatni odczyt ze śledzenia tętna przez kolejne widma; null, gdy śledzenie jest wyłączone
+/// albo jeszcze zbiera ścieżkę. Gdy nie jest null, to z niego pochodzi <paramref name="Bpm"/>.
+/// </param>
 public sealed record SessionStatus(
     MeasurementState State,
     double? Bpm,
@@ -42,7 +46,32 @@ public sealed record SessionStatus(
     double? BreathsPerMinute,
     RespirationResult? Respiration,
     double? ReadingSpread = null,
-    double? RecentRange = null);
+    double? RecentRange = null,
+    RidgeReading? Ridge = null);
+
+/// <summary>Podsumowanie jednego pomiaru.</summary>
+/// <param name="DurationSeconds">Czas od pierwszej do ostatniej klatki.</param>
+/// <param name="ReadingSeconds">Łączny czas z pewnym odczytem tętna.</param>
+/// <param name="MeanBpm">Średnie tętno z pewnych odczytów albo null, gdy ich nie było.</param>
+/// <param name="MinBpm">Najniższe pokazane tętno.</param>
+/// <param name="MaxBpm">Najwyższe pokazane tętno.</param>
+public sealed record SessionSummary(
+    double DurationSeconds, double ReadingSeconds, double? MeanBpm, double? MinBpm, double? MaxBpm)
+{
+    /// <summary>Jaką część pomiaru (0..1) odczyt był pewny.</summary>
+    public double ReadingShare => DurationSeconds > 0 ? Math.Clamp(ReadingSeconds / DurationSeconds, 0, 1) : 0;
+
+    /// <summary>Jedno zdanie do pokazania po zakończeniu pomiaru.</summary>
+    public string Describe()
+    {
+        int total = (int)Math.Round(DurationSeconds);
+        string length = total >= 60 ? $"{total / 60} min {total % 60} s" : $"{total} s";
+        if (MeanBpm is not { } mean || MinBpm is not { } min || MaxBpm is not { } max)
+            return $"Pomiar {length}, bez pewnego odczytu tętna.";
+        return $"Pomiar {length}: tętno średnio {Math.Round(mean):0}/min (od {Math.Round(min):0} do {Math.Round(max):0}), " +
+               $"pewny odczyt przez {Math.Round(100 * ReadingShare):0}% czasu.";
+    }
+}
 
 /// <summary>
 /// Przebieg pomiaru niezależny od źródła obrazu: przyjmuje średni kolor skóry z kolejnych
@@ -56,8 +85,12 @@ public sealed class MeasurementSession
     private const double NoFaceDelay = 0.5;
     private const double RespirationInterval = 2.0;
 
+    /// <summary>Jak długo po ostatnim pewnym odczycie ze śledzenia jego wartość zostaje na ekranie.</summary>
+    private const double RidgeHoldSeconds = 5.0;
+
     private readonly PulseEstimator _estimator;
     private readonly PulseTracker _tracker;
+    private readonly PulseRidgeTracker? _ridge;
     private readonly RespirationEstimator _respiration = new();
     private readonly RespirationTracker _breathTracker = new();
     private readonly bool _measureRespiration;
@@ -71,24 +104,47 @@ public sealed class MeasurementSession
 
     private PulseResult? _latest;
     private bool _latestAccepted;
+    private RidgeReading? _ridgeReading;
+    private double? _ridgeBpm;
+    private double _ridgeConfidentTime = double.NegativeInfinity;
     private double _lastSampleTime = double.NegativeInfinity;
     private double _lastEstimateTime = double.NegativeInfinity;
     private double _lastFrameTime = double.NaN;
     private double _fps;
 
+    // Podsumowanie pomiaru.
+    private double _firstFrameTime = double.NaN;
+    private double _readingSeconds, _bpmSum, _bpmMin = double.PositiveInfinity, _bpmMax = double.NegativeInfinity;
+    private int _bpmCount;
+
     /// <param name="measureRespiration">
     /// Czy liczyć też częstość oddechu. Ma to sens tylko dla twarzy; przy palcu na obiektywie
     /// metoda oddechowa (oparta na odcieniu skóry i ruchu głowy) nie ma zastosowania.
     /// </param>
+    /// <param name="trackRidge">
+    /// Czy pokazywane tętno ma pochodzić ze śledzenia przez kolejne widma (<see cref="PulseRidgeTracker"/>).
+    /// Śledzenie potrzebuje ok. 10 s od pierwszej estymacji; do tego czasu, i zawsze gdy jest wyłączone,
+    /// wynik wyznacza <see cref="PulseTracker"/> (każde okno oceniane osobno).
+    /// </param>
     public MeasurementSession(
         PulseEstimatorOptions? estimatorOptions = null,
         PulseTrackerOptions? trackerOptions = null,
-        bool measureRespiration = true)
+        bool measureRespiration = true,
+        bool trackRidge = true)
     {
         _estimator = new PulseEstimator(estimatorOptions);
         _tracker = new PulseTracker(trackerOptions);
+        _ridge = trackRidge ? new PulseRidgeTracker() : null;
         _measureRespiration = measureRespiration;
     }
+
+    /// <summary>Podsumowanie dotychczasowego pomiaru.</summary>
+    public SessionSummary Summary => new(
+        double.IsNaN(_firstFrameTime) || double.IsNaN(_lastFrameTime) ? 0 : _lastFrameTime - _firstFrameTime,
+        _readingSeconds,
+        _bpmCount > 0 ? _bpmSum / _bpmCount : null,
+        _bpmCount > 0 ? _bpmMin : null,
+        _bpmCount > 0 ? _bpmMax : null);
 
     /// <summary>Przetwarza jedną klatkę.</summary>
     /// <param name="time">Rosnący znacznik czasu klatki w sekundach.</param>
@@ -102,6 +158,7 @@ public sealed class MeasurementSession
         (double R, double G, double B)? sample,
         (double CenterY, double Width)? face = null)
     {
+        if (double.IsNaN(_firstFrameTime)) _firstFrameTime = time;
         UpdateFps(time);
 
         if (sample is { } color)
@@ -119,6 +176,9 @@ public sealed class MeasurementSession
         {
             _estimator.Reset();
             _tracker.Reset();
+            _ridge?.Reset();
+            _ridgeReading = null;
+            _ridgeBpm = null;
             _latest = null;
             _latestAccepted = false;
             _respiration.Reset();
@@ -142,6 +202,19 @@ public sealed class MeasurementSession
             _lastEstimateTime = time;
             _latest = _estimator.Estimate();
             _latestAccepted = _tracker.Update(time, _latest);
+            if (_ridge is not null)
+            {
+                _ridgeReading = _ridge.Update(time, _latest);
+                if (_ridgeReading is { IsConfident: true } confident)
+                {
+                    _ridgeBpm = confident.Bpm;
+                    _ridgeConfidentTime = time;
+                }
+                else if (_ridgeReading is null || time - _ridgeConfidentTime > RidgeHoldSeconds)
+                {
+                    _ridgeBpm = null;
+                }
+            }
             if (_latest is null)
             {
                 _recentRaw.Clear();
@@ -153,11 +226,25 @@ public sealed class MeasurementSession
             }
         }
 
+        // Gdy śledzenie ma już ścieżkę, to ono decyduje o wyniku; wcześniej — ocena pojedynczych okien.
+        bool tracked = _ridgeReading is not null;
+        double? bpm = tracked ? _ridgeBpm : _tracker.Bpm;
+        bool accepted = tracked ? _ridgeReading!.IsConfident : _latestAccepted;
+
         MeasurementState state;
         if (sample is null && time - _lastSampleTime > NoFaceDelay) state = MeasurementState.NoFace;
         else if (_latest is null) state = MeasurementState.Collecting;
-        else if (_latestAccepted && _tracker.Bpm is not null) state = MeasurementState.Measuring;
+        else if (accepted && bpm is not null) state = MeasurementState.Measuring;
         else state = MeasurementState.WeakSignal;
+
+        if (estimateUpdated && state == MeasurementState.Measuring && bpm is { } shown)
+        {
+            _readingSeconds += EstimateInterval;
+            _bpmSum += shown;
+            _bpmCount++;
+            _bpmMin = Math.Min(_bpmMin, shown);
+            _bpmMax = Math.Max(_bpmMax, shown);
+        }
 
         double missing = Math.Max(0, _estimator.Options.MinWindowSeconds - _estimator.BufferedSeconds);
         double? spread = null, range = null;
@@ -169,9 +256,9 @@ public sealed class MeasurementSession
         }
 
         return new SessionStatus(
-            state, _tracker.Bpm, _latest, missing, _fps, time, estimateUpdated, _latestAccepted,
+            state, bpm, _latest, missing, _fps, time, estimateUpdated, accepted,
             state == MeasurementState.NoFace ? null : _breathTracker.Current, _latestRespiration,
-            spread, range);
+            spread, range, _ridgeReading);
     }
 
     private void UpdateFps(double time)
