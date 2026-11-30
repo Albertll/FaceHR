@@ -1,0 +1,18 @@
+# Wyniki budowania
+bin/
+obj/
+TestResults/
+
+# Pliki środowisk programistycznych
+.vs/
+.idea/
+*.user
+*.suo
+
+# Zapisy pomiarów (dane z kamery i mikrofonu konkretnej osoby)
+logs/
+
+# Pakiety Androida budowane lokalnie
+*.apk
+*.aab
+*.keystore

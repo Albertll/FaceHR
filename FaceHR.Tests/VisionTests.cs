@@ -1,0 +1,114 @@
+using FaceHR.App.Vision;
+using FaceHR.Core;
+using OpenCvSharp;
+
+namespace FaceHR.Tests;
+
+/// <summary>Testy części obrazowej na sztucznych klatkach — bez użycia kamery.</summary>
+public class VisionTests
+{
+    private static string FaceModelPath =>
+        Path.Combine(AppContext.BaseDirectory, "Models", "face_detection_yunet_2023mar.onnx");
+
+    [Fact]
+    public void Model_twarzy_laduje_sie_i_nie_znajduje_twarzy_w_pustym_kadrze()
+    {
+        Assert.True(File.Exists(FaceModelPath), "Model YuNet nie został skopiowany do katalogu wyjściowego.");
+
+        using var tracker = new FaceTracker(FaceModelPath);
+        using var frame = new Mat(480, 640, MatType.CV_8UC3, new Scalar(90, 90, 90));
+
+        Assert.Null(tracker.Locate(frame));
+    }
+
+    [Fact]
+    public void Probnik_usrednia_tylko_piksele_skory()
+    {
+        // Lewa połowa obszaru w kolorze skóry, prawa niebieska.
+        using var frame = new Mat(200, 200, MatType.CV_8UC3, new Scalar(200, 60, 30));
+        using (var left = new Mat(frame, new Rect(0, 0, 100, 200)))
+            left.SetTo(new Scalar(110, 130, 180));
+        using var sampler = new SkinSampler();
+
+        bool ok = sampler.TrySample(frame, new Rect(0, 0, 200, 200), requireSkin: true,
+            out Scalar mean, out double fraction);
+
+        Assert.True(ok);
+        Assert.InRange(fraction, 0.49, 0.51);
+        Assert.Equal(110, mean.Val0, 3);
+        Assert.Equal(130, mean.Val1, 3);
+        Assert.Equal(180, mean.Val2, 3);
+    }
+
+    [Fact]
+    public void Probnik_odrzuca_obszar_bez_skory()
+    {
+        using var frame = new Mat(200, 200, MatType.CV_8UC3, new Scalar(200, 60, 30));
+        using var sampler = new SkinSampler();
+
+        Assert.False(sampler.TrySample(frame, new Rect(0, 0, 200, 200), requireSkin: true, out _, out _));
+        Assert.True(sampler.TrySample(frame, new Rect(0, 0, 200, 200), requireSkin: false, out _, out _));
+    }
+
+    [Fact]
+    public void Caly_tor_odczytuje_tetno_z_syntetycznego_wideo()
+    {
+        // Puls zmienia kolor o ułamek poziomu jasności (mniej niż 1/255); dopiero
+        // uśrednienie wielu zaszumionych pikseli pozwala go odzyskać — jak w prawdziwej kamerze.
+        const double bpm = 72;
+        using var pipeline = new PulsePipeline(faceModelPath: null);
+        using var clean = new Mat(480, 640, MatType.CV_32FC3);
+        using var noise = new Mat(480, 640, MatType.CV_32FC3);
+        using var frame = new Mat();
+        var face = new Rect(170, 60, 300, 360);
+
+        FrameStatus? status = null;
+        for (int i = 0; i < 15 * 30; i++)
+        {
+            double t = i / 30.0;
+            double light = 1 + 0.04 * Math.Sin(2 * Math.PI * 0.1 * t);
+            double pulse = 0.004 * Math.Sin(2 * Math.PI * bpm / 60 * t);
+
+            clean.SetTo(new Scalar(60, 60, 60));
+            using (var area = new Mat(clean, face))
+            {
+                area.SetTo(new Scalar(
+                    110 * light * (1 + 0.53 * pulse),
+                    130 * light * (1 + 0.77 * pulse),
+                    180 * light * (1 + 0.33 * pulse)));
+            }
+            Cv2.Randn(noise, Scalar.All(0), Scalar.All(2));
+            Cv2.Add(clean, noise, clean);
+            clean.ConvertTo(frame, MatType.CV_8UC3);
+
+            status = pipeline.Process(frame, t, drawOverlay: false);
+        }
+
+        Assert.NotNull(status);
+        Assert.Equal(MeasurementState.Measuring, status.State);
+        Assert.NotNull(status.Bpm);
+        Assert.InRange(status.Bpm.Value, bpm - 2, bpm + 2);
+
+        // Strefy twarzy są mierzone osobno i mają kolor zbliżony do całego obszaru.
+        Assert.NotNull(status.Zones);
+        Assert.Equal(FaceZones.Count, status.Zones.Length);
+        Assert.All(status.Zones, zone =>
+        {
+            Assert.NotNull(zone);
+            Assert.InRange(zone.Value.G, status.Sample!.Value.G - 3, status.Sample.Value.G + 3);
+        });
+    }
+
+    [Fact]
+    public void Tor_zglasza_brak_twarzy_gdy_w_ramce_nie_ma_skory()
+    {
+        using var pipeline = new PulsePipeline(faceModelPath: null);
+        using var frame = new Mat(480, 640, MatType.CV_8UC3, new Scalar(60, 60, 60));
+
+        FrameStatus status = pipeline.Process(frame, 0);
+        status = pipeline.Process(frame, 1);
+
+        Assert.Equal(MeasurementState.NoFace, status.State);
+        Assert.Null(status.Bpm);
+    }
+}
