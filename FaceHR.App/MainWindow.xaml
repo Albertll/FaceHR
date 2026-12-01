@@ -178,13 +178,25 @@
                     <TextBlock Text="ŹRÓDŁO OBRAZU" Style="{StaticResource Caption}" Margin="0,0,0,6" />
                     <ComboBox x:Name="CameraBox" FontSize="14" Padding="8,6"
                               ToolTip="Kamera: pomiar tętna jednej osoby siedzącej przed kamerą.&#x0a;Ekran: wykrywa twarze widoczne na wybranym monitorze (rozmowa wideo, film), rysuje wokół nich ramki i dopisuje tętno każdej osoby. Obraz po kompresji wideo niesie słabszy sygnał niż kamera, więc odczyt pojawia się rzadziej." />
-                    <CheckBox x:Name="RecordBox" IsChecked="True" Margin="0,12,0,0" FontSize="13"
+                    <ComboBox x:Name="ResolutionBox" FontSize="13" Padding="8,5" Margin="0,6,0,0"
+                              ToolTip="Rozdzielczość obrazu z kamery (nie dotyczy źródła „Ekran”).&#x0a;640×480: domyślna, kamera oddaje ją bez kompresji przy 30 kl./s.&#x0a;1280×720: twarz zajmuje więcej pikseli, ale przy 30 kl./s kamera oddaje ten obraz skompresowany (MJPG), co może osłabiać sygnał pulsu. Do porównań." />
+                    <CheckBox x:Name="ExposureBox" IsChecked="False" Margin="0,8,0,0" FontSize="13"
+                              Foreground="#E8EAED" Content="Zablokuj ekspozycję kamery"
+                              Checked="OnExposureToggled" Unchecked="OnExposureToggled"
+                              ToolTip="Zamraża ekspozycję kamery na bieżącej wartości (po 3 s od startu, żeby kamera zdążyła dobrać jasność). Automatyka kamery poprawia jasność małymi skokami, które trafiają do mierzonego koloru skóry. Balans bieli zostaje automatyczny: jego wyłączenie przestawiało kamerę na zimną barwę, przy której maska skóry przestawała działać. Przy zmianie oświetlenia odznacz i zaznacz ponownie. Po zatrzymaniu pomiaru automatyka wraca. Nie dotyczy źródła „Ekran”." />
+                    <CheckBox x:Name="RecordBox" IsChecked="True" Margin="0,8,0,0" FontSize="13"
                               Foreground="#E8EAED" Content="Zapisuj pomiar do pliku"
                               ToolTip="Zapisywane są tylko liczby (kolor skóry, tętno, jakość sygnału), bez obrazu z kamery." />
-                    <CheckBox x:Name="MaskBox" IsChecked="True" Margin="0,6,0,0" FontSize="13"
-                              Foreground="#E8EAED" Content="Pokaż mierzone piksele"
+                    <WrapPanel Margin="0,6,0,0">
+                    <CheckBox x:Name="MaskBox" IsChecked="True" Margin="0,0,14,0" FontSize="13"
+                              Foreground="#E8EAED" Content="Mierzone piksele"
                               Checked="OnMaskToggled" Unchecked="OnMaskToggled"
                               ToolTip="Podświetla na zielono piksele, z których liczony jest średni kolor skóry. Tylko podgląd — nie wpływa na pomiar." />
+                    <CheckBox x:Name="MapBox" IsChecked="False" FontSize="13"
+                              Foreground="#E8EAED" Content="Mapa pulsu"
+                              Checked="OnMapToggled" Unchecked="OnMapToggled"
+                              ToolTip="Dzieli mierzony obszar twarzy na 120 pól i podświetla na niebiesko te, których sygnał zgadza się z pulsem z całej twarzy — im jaśniej, tym lepiej. Mapa pojawia się po ok. 6 s, wymaga nieruchomej twarzy i ma sens tylko przy pewnym odczycie tętna. Tylko podgląd — nie wpływa na pomiar." />
+                    </WrapPanel>
                     <TextBlock Margin="0,6,0,0" FontSize="12">
                         <Hyperlink Click="OnOpenLogsClicked" Foreground="{StaticResource MutedBrush}">Otwórz folder zapisów</Hyperlink>
                     </TextBlock>
@@ -193,9 +205,9 @@
                 <StackPanel>
                     <TextBlock Text="TĘTNO" Style="{StaticResource Caption}" />
                     <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
-                        <TextBlock x:Name="BpmText" Text="--" FontSize="88" FontWeight="SemiBold"
+                        <TextBlock x:Name="BpmText" Text="--" FontSize="76" FontWeight="SemiBold"
                                    Foreground="{StaticResource AccentBrush}" Opacity="0.45" />
-                        <TextBlock Text="uderzeń/min" FontSize="14" Margin="10,0,0,22"
+                        <TextBlock Text="uderzeń/min" FontSize="14" Margin="10,0,0,18"
                                    VerticalAlignment="Bottom" Foreground="{StaticResource MutedBrush}" />
                     </StackPanel>
 
@@ -207,19 +219,19 @@
                     <ProgressBar x:Name="QualityBar" Minimum="0" Maximum="1" Height="8"
                                  Background="#2A2F38" BorderThickness="0" Foreground="#5BD67A" />
 
-                    <TextBlock x:Name="StatusText" TextWrapping="Wrap" FontSize="15" Margin="0,18,0,0"
+                    <TextBlock x:Name="StatusText" TextWrapping="Wrap" FontSize="15" Margin="0,12,0,0"
                                Text="Kliknij Start, aby włączyć kamerę." />
                     <TextBlock x:Name="DetailsText" TextWrapping="Wrap" FontSize="12" Margin="0,10,0,0"
                                Foreground="{StaticResource MutedBrush}" />
 
                     <!-- Parametry pomocnicze: nie wpływają na wynik, pomagają zrozumieć, skąd bierze się jakość. -->
-                    <TextBlock Text="DIAGNOSTYKA" Style="{StaticResource Caption}" Margin="0,16,0,6" />
+                    <TextBlock Text="DIAGNOSTYKA" Style="{StaticResource Caption}" Margin="0,12,0,6" />
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" FontSize="13" LineHeight="21" LineStackingStrategy="BlockLineHeight"
+                        <TextBlock Grid.Column="0" FontSize="13" LineHeight="19" LineStackingStrategy="BlockLineHeight"
                                    Foreground="{StaticResource MutedBrush}"
                                    ToolTip="SNR: udział mocy w piku tętna; powyżej progu odczyt jest wyraźny.&#x0a;Rozrzut odczytów: jak bardzo różni się pięć ostatnich surowych odczytów.&#x0a;Zmiana tętna: o ile surowe tętno zmieniło się w ostatnich 12 s — duża wartość obniża SNR mimo dobrego sygnału.&#x0a;Zgodność stref: ile z trzech stref (czoło, policzki) wskazuje z osobna to samo tętno.&#x0a;Powtarzalność: na ile przebieg powtarza się z okresem tętna (0–1).&#x0a;Pokrycie skórą: jaka część mierzonego obszaru została uznana za skórę.&#x0a;Ruch twarzy: przesunięcie lub zmiana rozmiaru w ostatniej sekundzie, w procentach szerokości twarzy.">
                             <Run Text="SNR / próg" /><LineBreak />
@@ -230,7 +242,7 @@
                             <Run Text="Pokrycie skórą" /><LineBreak />
                             <Run Text="Ruch twarzy" />
                         </TextBlock>
-                        <TextBlock x:Name="DiagnosticsText" Grid.Column="1" FontSize="13" LineHeight="21"
+                        <TextBlock x:Name="DiagnosticsText" Grid.Column="1" FontSize="13" LineHeight="19"
                                    LineStackingStrategy="BlockLineHeight" TextAlignment="Right" />
                     </Grid>
                 </StackPanel>

@@ -22,6 +22,12 @@ public partial class MainWindow : Window
 
     private const int CameraCount = 4;
 
+    /// <summary>Tryby pracy kamery do wyboru w oknie; pierwszy jest domyślny.</summary>
+    private static readonly CameraFormat[] CameraFormats = [CameraFormat.Default, CameraFormat.Hd];
+
+    // Rozmiar ostatnio pokazanej klatki z kamery — do szczegółów pod stanem pomiaru.
+    private int _frameWidth, _frameHeight;
+
     private readonly CaptureWorker _worker;
 
     // Tryb „Ekran”: twarze z wybranego monitora, ramki i tętno rysowane na nim przez nakładkę.
@@ -69,10 +75,14 @@ public partial class MainWindow : Window
             sources.Add($"Ekran {i + 1} ({_screens[i].Width}×{_screens[i].Height})");
         CameraBox.ItemsSource = sources;
         CameraBox.SelectedIndex = 0;
+        ResolutionBox.ItemsSource = CameraFormats.Select(format => "Kamera: " + format.Describe()).ToArray();
+        ResolutionBox.SelectedIndex = 0;
         ResetReadings();
 
         _worker = new CaptureWorker(hasFaceModel ? FaceModelPath : null);
         _worker.ShowMask = MaskBox.IsChecked == true;
+        _worker.ShowPulseMap = MapBox.IsChecked == true;
+        _worker.LockExposure = ExposureBox.IsChecked == true;
         _worker.FrameProcessed += OnFrameProcessed;
         _worker.Stopped += error => Dispatcher.BeginInvoke(() => OnWorkerStopped(error));
 
@@ -100,6 +110,7 @@ public partial class MainWindow : Window
         DrawTrend();
         StartButton.Content = "Stop";
         CameraBox.IsEnabled = false;
+        ResolutionBox.IsEnabled = false;
         RecordBox.IsEnabled = false;
         string? logDirectory = RecordBox.IsChecked == true ? LogDirectory : null;
 
@@ -121,13 +132,27 @@ public partial class MainWindow : Window
 
         StatusText.Text = "Uruchamiam kamerę…";
         VideoPlaceholder.Text = "Uruchamiam kamerę…";
-        _worker.Start(CameraBox.SelectedIndex, logDirectory);
+        _frameWidth = _frameHeight = 0;
+        _worker.Start(
+            CameraBox.SelectedIndex, logDirectory, CameraFormats[Math.Max(0, ResolutionBox.SelectedIndex)]);
     }
 
     private void OnMaskToggled(object sender, RoutedEventArgs e)
     {
         // Zdarzenie przychodzi też podczas tworzenia okna, zanim powstanie wątek kamery.
         if (_worker is not null) _worker.ShowMask = MaskBox.IsChecked == true;
+    }
+
+    private void OnExposureToggled(object sender, RoutedEventArgs e)
+    {
+        // Zdarzenie przychodzi też podczas tworzenia okna, zanim powstanie wątek kamery.
+        if (_worker is not null) _worker.LockExposure = ExposureBox.IsChecked == true;
+    }
+
+    private void OnMapToggled(object sender, RoutedEventArgs e)
+    {
+        // Zdarzenie przychodzi też podczas tworzenia okna, zanim powstanie wątek kamery.
+        if (_worker is not null) _worker.ShowPulseMap = MapBox.IsChecked == true;
     }
 
     private void OnOpenLogsClicked(object sender, RoutedEventArgs e)
@@ -185,6 +210,7 @@ public partial class MainWindow : Window
 
     private void ShowFrame(Mat frame)
     {
+        (_frameWidth, _frameHeight) = (frame.Width, frame.Height);
         if (_bitmap is null || _bitmap.PixelWidth != frame.Width || _bitmap.PixelHeight != frame.Height)
         {
             _bitmap = frame.ToWriteableBitmap();
@@ -226,6 +252,8 @@ public partial class MainWindow : Window
         };
 
         var details = new List<string> { $"{status.Fps:0} kl./s" };
+        // Rozmiar, który kamera faktycznie oddaje — może być inny niż ten, o który poproszono.
+        if (_frameWidth > 0) details.Add($"obraz {_frameWidth}×{_frameHeight}");
         if (status.Pulse is { } pulse) details.Add($"okno {pulse.WindowSeconds:0} s");
         ShowDiagnostics(status);
         ShowVariants(status.Variants);
@@ -233,6 +261,22 @@ public partial class MainWindow : Window
         AddTrendPoint(
             status.Time, present ? status.Bpm : null, status.State == MeasurementState.Measuring,
             present ? status.Pulse?.Quality ?? 0 : 0);
+        if (ExposureBox.IsChecked == true)
+        {
+            details.Add(_worker.ExposureLocked switch
+            {
+                true => "ekspozycja zablokowana",
+                false => "kamera nie pozwala zablokować ekspozycji",
+                _ => "ekspozycja: czekam na ustalenie obrazu",
+            });
+        }
+        if (MapBox.IsChecked == true)
+        {
+            // Ile pól mierzonego obszaru wyraźnie niesie puls (zgodność co najmniej 0,5).
+            details.Add(status.PulseMap is { } map
+                ? $"mapa pulsu: {100.0 * map.Count(w => w >= 0.5) / map.Length:0}% pól z wyraźnym pulsem"
+                : "mapa pulsu: zbieram dane");
+        }
         if (!status.TracksFace) details.Add("bez modelu twarzy");
         if (_worker.RecordingPath is not null) details.Add("zapis włączony");
         if (status.Fps is > 0 and < 20) details.Add("mało klatek — pomiar może być niedokładny");
@@ -592,6 +636,7 @@ public partial class MainWindow : Window
         StartButton.Content = "Start";
         StartButton.IsEnabled = true;
         CameraBox.IsEnabled = true;
+        ResolutionBox.IsEnabled = true;
         RecordBox.IsEnabled = true;
     }
 

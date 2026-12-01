@@ -16,6 +16,10 @@ namespace FaceHR.App.Vision;
 /// <param name="EstimateUpdated">Czy przy tej klatce wykonano nową próbę estymacji.</param>
 /// <param name="EstimateAccepted">Czy ostatnia estymacja została przyjęta do pokazywanego wyniku.</param>
 /// <param name="Zones">Średni kolor stref twarzy (czoło, policzki) albo null, gdy twarzy nie znaleziono.</param>
+/// <param name="PulseMap">
+/// Mapa pulsu (gdy włączona i gotowa): zgodność każdego pola mierzonego obszaru z pulsem, 0..1,
+/// wierszami od lewego górnego; siatka <see cref="PulsePipeline.MapColumns"/> × <see cref="PulsePipeline.MapRows"/>.
+/// </param>
 public sealed record FrameStatus(
     MeasurementState State,
     double? Bpm,
@@ -35,7 +39,8 @@ public sealed record FrameStatus(
     FrameDiagnostics? Diagnostics = null,
     IReadOnlyList<VariantReading>? Variants = null,
     RidgeReading? Ridge = null,
-    MeasurementHint Hint = MeasurementHint.None);
+    MeasurementHint Hint = MeasurementHint.None,
+    double[]? PulseMap = null);
 
 /// <summary>
 /// Tętno policzone tym samym algorytmem z innego wariantu obszaru pomiaru — do porównania
@@ -85,6 +90,24 @@ public sealed class PulsePipeline : IDisposable
 
     private readonly Mat _measuredMask = new();
     private readonly Mat _tinted = new();
+
+    // Mapa pulsu: mierzony obszar podzielony na pola, każde z własnym sygnałem. Tylko podgląd.
+    public const int MapColumns = 10;
+    public const int MapRows = 12;
+
+    /// <summary>Zgodność z pulsem, od której pole zaczyna być podświetlane (sam szum daje do ok. 0,3).</summary>
+    public const double MapFloor = 0.3;
+
+    /// <summary>Zgodność, przy której podświetlenie pola jest pełne.</summary>
+    public const double MapFull = 0.8;
+
+    private static readonly Scalar MapColor = new(255, 220, 40);
+    private const double MapStrength = 0.65;
+    private readonly PulseMap _pulseMap = new(MapColumns, MapRows);
+    private readonly Mat _mapPixels = new();
+    private readonly Mat _mapCells = new();
+    private readonly float[] _mapColors = new float[3 * MapColumns * MapRows];
+    private double[]? _mapWeights;
 
     private readonly FaceTracker? _tracker;
     private readonly SkinSampler _sampler = new();
@@ -142,7 +165,12 @@ public sealed class PulsePipeline : IDisposable
     /// <param name="time">Rosnący znacznik czasu klatki w sekundach.</param>
     /// <param name="drawOverlay">Czy narysować ramkę mierzonego obszaru.</param>
     /// <param name="showMask">Czy podświetlić piksele, które weszły do średniego koloru.</param>
-    public FrameStatus Process(Mat frame, double time, bool drawOverlay = true, bool showMask = false)
+    /// <param name="showPulseMap">
+    /// Czy liczyć mapę pulsu i podświetlać pola, które niosą puls (zastępuje podświetlenie
+    /// mierzonych pikseli, gdy mapa jest już gotowa — po ok. 6 s od włączenia).
+    /// </param>
+    public FrameStatus Process(
+        Mat frame, double time, bool drawOverlay = true, bool showMask = false, bool showPulseMap = false)
     {
         // Bez modelu twarzy rolę prostokąta twarzy pełni stała ramka na środku kadru.
         Rect? face = _tracker is null ? GuideRegion(frame.Width, frame.Height) : _tracker.Locate(frame);
@@ -168,6 +196,15 @@ public sealed class PulsePipeline : IDisposable
         // Obszar zaczepiony o punkty twarzy; bez modelu twarzy punktów nie ma, więc pokrywa się z głównym.
         Rect? anchored = _tracker is null ? region : _tracker.AnchoredRegion();
         (double R, double G, double B)?[]? zones = face is { } box ? SampleZones(frame, box, anchored) : null;
+        if (showPulseMap && sample is not null && region is { } mapped)
+        {
+            SamplePulseMap(frame, mapped, time);
+        }
+        else if (!showPulseMap || region is null)
+        {
+            _pulseMap.Reset();
+            _mapWeights = null;
+        }
 
         // Położenie twarzy przydaje się pomiarowi oddechu (głowa lekko porusza się w jego rytm).
         (double CenterY, double Width)? position = region is { } placed
@@ -175,8 +212,14 @@ public sealed class PulsePipeline : IDisposable
             : null;
         SessionStatus status = _session.Process(time, sample, position);
 
+        // Mapa odświeża się razem z estymacją; wzorcem jest tętno pokazywane, a gdy go nie ma — surowe.
+        if (showPulseMap && status.EstimateUpdated)
+            _mapWeights = status.Pulse is { } latest ? _pulseMap.Compute(status.Bpm ?? latest.Bpm) : null;
+
         // Rysowanie dopiero po wszystkich pomiarach, żeby nie wpływało na średni kolor.
-        if (showMask && sample is not null && region is { } measured)
+        if (showPulseMap && _mapWeights is { } weights && sample is not null && region is { } heated)
+            DrawPulseMap(frame, heated, weights);
+        else if (showMask && sample is not null && region is { } measured)
             TintMeasuredPixels(frame, measured, maskUsed);
         if (drawOverlay && region is { } shown)
             Cv2.Rectangle(frame, shown, sample is not null ? ActiveColor : IdleColor, 2, LineTypes.AntiAlias);
@@ -199,7 +242,63 @@ public sealed class PulsePipeline : IDisposable
         return new FrameStatus(
             status.State, status.Bpm, status.Pulse, status.SecondsToFirstReading, status.Fps,
             skinFraction, TracksFace, time, sample, region, status.EstimateUpdated, status.EstimateAccepted, zones,
-            status.BreathsPerMinute, status.Respiration, diagnostics, variants, status.Ridge, hint);
+            status.BreathsPerMinute, status.Respiration, diagnostics, variants, status.Ridge, hint,
+            showPulseMap ? _mapWeights : null);
+    }
+
+    /// <summary>Średni kolor każdego pola siatki rozpiętej na mierzonym obszarze — przed rysowaniem na klatce.</summary>
+    private void SamplePulseMap(Mat frame, Rect region, double time)
+    {
+        region &= new Rect(0, 0, frame.Width, frame.Height);
+        if (region.Width < 2 * MapColumns || region.Height < 2 * MapRows)
+        {
+            // Pola mniejsze niż 2×2 piksele to już sam szum.
+            _pulseMap.Reset();
+            _mapWeights = null;
+            return;
+        }
+
+        // Średnie liczone na liczbach zmiennoprzecinkowych: puls zmienia kolor o ułamek poziomu
+        // jasności, więc zaokrąglenie średniej pola do liczby całkowitej by go zgubiło.
+        using (var view = new Mat(frame, region))
+            view.ConvertTo(_mapPixels, MatType.CV_32FC3);
+        Cv2.Resize(_mapPixels, _mapCells, new Size(MapColumns, MapRows), 0, 0, InterpolationFlags.Area);
+        if (!_mapCells.GetArray(out Vec3f[] cells) || cells.Length != MapColumns * MapRows) return;
+        for (int i = 0; i < cells.Length; i++)
+        {
+            _mapColors[3 * i] = cells[i].Item2;
+            _mapColors[3 * i + 1] = cells[i].Item1;
+            _mapColors[3 * i + 2] = cells[i].Item0;
+        }
+        _pulseMap.Add(time, _mapColors);
+    }
+
+    /// <summary>Podświetla pola mierzonego obszaru tym mocniej, im lepiej ich sygnał zgadza się z pulsem.</summary>
+    private static void DrawPulseMap(Mat frame, Rect region, double[] weights)
+    {
+        region &= new Rect(0, 0, frame.Width, frame.Height);
+        if (region.Width < MapColumns || region.Height < MapRows) return;
+
+        for (int row = 0; row < MapRows; row++)
+        {
+            for (int column = 0; column < MapColumns; column++)
+            {
+                double level = (weights[row * MapColumns + column] - MapFloor) / (MapFull - MapFloor);
+                double strength = MapStrength * Math.Clamp(level, 0, 1);
+                if (strength < 0.03) continue;
+
+                int x0 = region.X + column * region.Width / MapColumns;
+                int x1 = region.X + (column + 1) * region.Width / MapColumns;
+                int y0 = region.Y + row * region.Height / MapRows;
+                int y1 = region.Y + (row + 1) * region.Height / MapRows;
+                using var cell = new Mat(frame, new Rect(x0, y0, x1 - x0, y1 - y0));
+                cell.ConvertTo(cell, -1, 1 - strength);
+                Cv2.Add(
+                    cell,
+                    new Scalar(MapColor.Val0 * strength, MapColor.Val1 * strength, MapColor.Val2 * strength),
+                    cell);
+            }
+        }
     }
 
     /// <summary>Podsumowanie dotychczasowego pomiaru (czas, tętno średnie i skrajne, udział pewnych odczytów).</summary>
@@ -375,6 +474,8 @@ public sealed class PulsePipeline : IDisposable
     public void Dispose()
     {
         _tracker?.Dispose();
+        _mapPixels.Dispose();
+        _mapCells.Dispose();
         _sampler.Dispose();
         _measuredMask.Dispose();
         _tinted.Dispose();
