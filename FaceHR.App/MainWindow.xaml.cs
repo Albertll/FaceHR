@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
@@ -20,7 +20,18 @@ public partial class MainWindow : Window
 
     private static readonly string LogDirectory = FindLogDirectory();
 
+    private const int CameraCount = 4;
+
     private readonly CaptureWorker _worker;
+
+    // Tryb „Ekran”: twarze z wybranego monitora, ramki i tętno rysowane na nim przez nakładkę.
+    private readonly ScreenWorker? _screenWorker;
+    private readonly IReadOnlyList<ScreenInfo> _screens = [];
+    private FaceOverlay? _overlay;
+    private int _screenFramePending;
+    private double _lastOverlayTime;
+    private int? _followedFace;
+
     private WriteableBitmap? _bitmap;
     private PulseResult? _shownPulse;
     private int _framePending;
@@ -39,22 +50,47 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
-        CameraBox.ItemsSource = Enumerable.Range(0, 4).Select(i => $"Kamera {i}").ToArray();
+        bool hasFaceModel = System.IO.File.Exists(FaceModelPath);
+        // Pomiar z ekranu wymaga modelu twarzy: bez niego nie wiadomo, gdzie na ekranie mierzyć.
+        if (hasFaceModel)
+        {
+            try
+            {
+                _screens = ScreenGrabber.ListScreens();
+            }
+            catch (Exception)
+            {
+                // Bez listy monitorów zostają same kamery.
+            }
+        }
+
+        var sources = Enumerable.Range(0, CameraCount).Select(i => $"Kamera {i}").ToList();
+        for (int i = 0; i < _screens.Count; i++)
+            sources.Add($"Ekran {i + 1} ({_screens[i].Width}×{_screens[i].Height})");
+        CameraBox.ItemsSource = sources;
         CameraBox.SelectedIndex = 0;
         ResetReadings();
 
-        _worker = new CaptureWorker(System.IO.File.Exists(FaceModelPath) ? FaceModelPath : null);
+        _worker = new CaptureWorker(hasFaceModel ? FaceModelPath : null);
         _worker.ShowMask = MaskBox.IsChecked == true;
         _worker.FrameProcessed += OnFrameProcessed;
         _worker.Stopped += error => Dispatcher.BeginInvoke(() => OnWorkerStopped(error));
+
+        if (_screens.Count > 0)
+        {
+            _screenWorker = new ScreenWorker(FaceModelPath);
+            _screenWorker.FrameProcessed += OnScreenFrameProcessed;
+            _screenWorker.Stopped += error => Dispatcher.BeginInvoke(() => OnScreenWorkerStopped(error));
+        }
     }
 
     private void OnStartClicked(object sender, RoutedEventArgs e)
     {
-        if (_worker.IsRunning)
+        if (_worker.IsRunning || _screenWorker is { IsRunning: true })
         {
             StartButton.IsEnabled = false;
             _worker.Stop();
+            _screenWorker?.Stop();
             return;
         }
 
@@ -62,12 +98,30 @@ public partial class MainWindow : Window
         // Wykres z poprzedniego pomiaru zostaje na ekranie po Stop; znika dopiero przy nowym Start.
         _trend.Clear();
         DrawTrend();
-        StatusText.Text = "Uruchamiam kamerę…";
-        VideoPlaceholder.Text = "Uruchamiam kamerę…";
         StartButton.Content = "Stop";
         CameraBox.IsEnabled = false;
         RecordBox.IsEnabled = false;
-        _worker.Start(CameraBox.SelectedIndex, RecordBox.IsChecked == true ? LogDirectory : null);
+        string? logDirectory = RecordBox.IsChecked == true ? LogDirectory : null;
+
+        int screenIndex = CameraBox.SelectedIndex - CameraCount;
+        if (screenIndex >= 0 && screenIndex < _screens.Count && _screenWorker is not null)
+        {
+            ScreenInfo screen = _screens[screenIndex];
+            StatusText.Text = "Szukam twarzy na ekranie…";
+            VideoPlaceholder.Visibility = Visibility.Collapsed;
+            FacesPanel.Visibility = Visibility.Visible;
+            MaskBox.IsEnabled = false;
+            ShowFaceList([]);
+            _followedFace = null;
+            _lastOverlayTime = double.NegativeInfinity;
+            _overlay = new FaceOverlay(screen);
+            _screenWorker.Start(screen, logDirectory);
+            return;
+        }
+
+        StatusText.Text = "Uruchamiam kamerę…";
+        VideoPlaceholder.Text = "Uruchamiam kamerę…";
+        _worker.Start(CameraBox.SelectedIndex, logDirectory);
     }
 
     private void OnMaskToggled(object sender, RoutedEventArgs e)
@@ -175,7 +229,10 @@ public partial class MainWindow : Window
         if (status.Pulse is { } pulse) details.Add($"okno {pulse.WindowSeconds:0} s");
         ShowDiagnostics(status);
         ShowVariants(status.Variants);
-        AddTrendPoint(status);
+        bool present = status.State != MeasurementState.NoFace;
+        AddTrendPoint(
+            status.Time, present ? status.Bpm : null, status.State == MeasurementState.Measuring,
+            present ? status.Pulse?.Quality ?? 0 : 0);
         if (!status.TracksFace) details.Add("bez modelu twarzy");
         if (_worker.RecordingPath is not null) details.Add("zapis włączony");
         if (status.Fps is > 0 and < 20) details.Add("mało klatek — pomiar może być niedokładny");
@@ -249,18 +306,160 @@ public partial class MainWindow : Window
     }
 
     /// <summary>Dopisuje do historii punkt co pół sekundy i odświeża wykres tętna.</summary>
-    private void AddTrendPoint(FrameStatus status)
+    private void AddTrendPoint(double time, double? bpm, bool stable, double quality)
     {
-        if (_trend.Count > 0 && status.Time - _trend[^1].Time < TrendInterval) return;
+        if (_trend.Count > 0 && time - _trend[^1].Time < TrendInterval) return;
 
-        bool present = status.State != MeasurementState.NoFace;
-        _trend.Add(new TrendPoint(
-            status.Time,
-            present ? status.Bpm : null,
-            status.State == MeasurementState.Measuring,
-            present ? status.Pulse?.Quality ?? 0 : 0));
-        _trend.RemoveAll(p => p.Time < status.Time - TrendSeconds);
+        _trend.Add(new TrendPoint(time, bpm, stable, quality));
+        _trend.RemoveAll(p => p.Time < time - TrendSeconds);
         DrawTrend();
+    }
+
+    /// <summary>Wątek przechwytywania ekranu: przekazuje stan twarzy do wątku interfejsu.</summary>
+    private void OnScreenFrameProcessed(MultiFaceStatus status)
+    {
+        // Jeśli interfejs nie nadąża, ta klatka nie jest pokazywana (pomiar jej nie traci).
+        if (Interlocked.CompareExchange(ref _screenFramePending, 1, 0) != 0) return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            try
+            {
+                if (_screenWorker is { IsRunning: true }) ShowScreenStatus(status);
+            }
+            finally
+            {
+                Volatile.Write(ref _screenFramePending, 0);
+            }
+        });
+    }
+
+    private void ShowScreenStatus(MultiFaceStatus status)
+    {
+        // Ramki na ekranie wystarczy poprawiać 10 razy na sekundę: twarze w oknie rozmowy stoją prawie w miejscu.
+        if (_overlay is not null && status.Time - _lastOverlayTime >= 0.1)
+        {
+            _lastOverlayTime = status.Time;
+            _overlay.Update(status.Faces);
+        }
+
+        var culture = CultureInfo.GetCultureInfo("pl-PL");
+        FaceReading? followed = PickFollowedFace(status.Faces);
+        bool stable = followed?.State == MeasurementState.Measuring;
+
+        // Duży wynik, wykres i przebieg pulsu dotyczą jednej twarzy: największej z mierzonych.
+        // Przy słabym sygnale przygaszona liczba to wartość niepewna, którą akurat wskazuje śledzenie.
+        BpmText.Text = followed?.DisplayBpm is { } bpm ? Math.Round(bpm).ToString("0", CultureInfo.InvariantCulture) : "--";
+        BpmText.Opacity = stable ? 1 : 0.45;
+        BreathText.Text = followed is null
+            ? "Oddech nie jest mierzony z ekranu"
+            : $"Duży wynik i wykresy: twarz {followed.Id}";
+        QualityBar.Value = followed?.Pulse?.Quality ?? 0;
+
+        int measured = status.Faces.Count(f => f.IsMeasured);
+        int reading = status.Faces.Count(f => f.IsMeasured && f.State == MeasurementState.Measuring);
+        StatusText.Text = status.Faces.Count == 0
+            ? "Nie widzę twarzy na ekranie."
+            : measured == 0
+                ? "Widzę tylko nieruchome obrazy twarzy — w nich pulsu nie ma."
+                : $"Twarze w żywym obrazie: {measured}, z pewnym odczytem tętna: {reading}.";
+
+        var details = new List<string> { $"{status.Fps:0} kl./s", $"ekran {status.Width}×{status.Height}" };
+        if (_screenWorker?.Method is { } method) details.Add(method);
+        if (_screenWorker?.RecordingPath is not null) details.Add("zapis włączony");
+        if (status.Fps is > 0 and < 20) details.Add("mało klatek — pomiar może być niedokładny");
+        DetailsText.Text = string.Join(" · ", details);
+
+        ShowFaceList(status.Faces);
+
+        const string none = "—";
+        PulseResult? pulse = followed?.Pulse;
+        DiagnosticsText.Text = string.Join(Environment.NewLine,
+        [
+            pulse is null ? none : string.Format(culture, "{0:+0.0;-0.0;0.0} / {1:0.0} dB", pulse.SnrDb, pulse.ThresholdDb),
+            none,
+            none,
+            none,
+            pulse is null || double.IsNaN(pulse.Autocorrelation) ? none : string.Format(culture, "{0:0.00}", pulse.Autocorrelation),
+            followed is null ? none : string.Format(culture, "{0:0}%", 100 * followed.SkinFraction),
+            none,
+        ]);
+
+        AddTrendPoint(status.Time, followed?.DisplayBpm, stable, followed?.Pulse?.Quality ?? 0);
+        if (!ReferenceEquals(pulse, _shownPulse))
+        {
+            _shownPulse = pulse;
+            DrawWaveform();
+        }
+    }
+
+    /// <summary>
+    /// Wybiera twarz, której dotyczy duży wynik: dotychczasową, dopóki jest mierzona,
+    /// a potem największą z mierzonych. Null, gdy żadna nie jest żywym obrazem.
+    /// </summary>
+    private FaceReading? PickFollowedFace(IReadOnlyList<FaceReading> faces)
+    {
+        FaceReading? current = faces.FirstOrDefault(f => f.Id == _followedFace && f.IsMeasured);
+        current ??= faces.Where(f => f.IsMeasured).MaxBy(f => f.Box.Width * f.Box.Height);
+        _followedFace = current?.Id;
+        return current;
+    }
+
+    /// <summary>Wypełnia listę twarzy pokazywaną w miejscu podglądu.</summary>
+    private void ShowFaceList(IReadOnlyList<FaceReading> faces)
+    {
+        if (faces.Count == 0)
+        {
+            FaceNamesText.Text = "Brak twarzy";
+            FaceBpmText.Text = "";
+            FaceStateText.Text = "";
+            return;
+        }
+
+        var names = new List<string>();
+        var bpm = new List<string>();
+        var states = new List<string>();
+        foreach (FaceReading face in faces)
+        {
+            names.Add($"Twarz {face.Id}");
+            // W nawiasie: wartość niepewna (słaby sygnał).
+            string value = face.DisplayBpm is { } shown
+                ? Math.Round(shown).ToString("0", CultureInfo.InvariantCulture)
+                : "";
+            bpm.Add(value.Length == 0 ? "—"
+                : face.State == MeasurementState.Measuring ? $"{value} /min"
+                : $"({value}) /min");
+            states.Add(!face.IsVisible ? "chwilowo niewidoczna — pomiar podtrzymany" : face.Motion switch
+            {
+                ImageMotion.Still => "nieruchomy obraz",
+                ImageMotion.Unknown => "sprawdzam…",
+                _ => face.State switch
+                {
+                    MeasurementState.Measuring => "pewny odczyt",
+                    MeasurementState.Collecting =>
+                        $"zbieram dane, jeszcze ok. {Math.Ceiling(face.SecondsToFirstReading):0} s",
+                    MeasurementState.WeakSignal => face.Trust switch
+                    {
+                        ReadingTrust.Uncertain => "sygnał słaby — wartość niepewna",
+                        ReadingTrust.VeryWeak => "sygnał bardzo słaby — wartość przypadkowa",
+                        _ => "sygnał za słaby",
+                    },
+                    _ => "nie widać skóry",
+                },
+            });
+        }
+        FaceNamesText.Text = string.Join(Environment.NewLine, names);
+        FaceBpmText.Text = string.Join(Environment.NewLine, bpm);
+        FaceStateText.Text = string.Join(Environment.NewLine, states);
+    }
+
+    private void OnScreenWorkerStopped(string? error)
+    {
+        _overlay?.Close();
+        _overlay = null;
+        FacesPanel.Visibility = Visibility.Collapsed;
+        MaskBox.IsEnabled = true;
+        FinishMeasurement(error, _screenWorker?.LastSummary, _screenWorker?.RecordingPath);
     }
 
     /// <summary>
@@ -372,14 +571,20 @@ public partial class MainWindow : Window
 
     private void OnWorkerStopped(string? error)
     {
-        ResetReadings();
         VideoImage.Source = null;
         _bitmap = null;
+        FinishMeasurement(
+            error, _worker.LastSummary is { DurationSeconds: >= 1 } done ? done.Describe() : null, _worker.RecordingPath);
+    }
+
+    /// <summary>Przywraca okno do stanu sprzed pomiaru i pokazuje błąd albo podsumowanie.</summary>
+    private void FinishMeasurement(string? error, string? summary, string? recordingPath)
+    {
+        ResetReadings();
         VideoPlaceholder.Text = "Kamera wyłączona";
         VideoPlaceholder.Visibility = Visibility.Visible;
         // Po zwykłym zakończeniu: podsumowanie pomiaru i, jeśli był zapis, nazwa pliku.
-        string? summary = _worker.LastSummary is { DurationSeconds: >= 1 } done ? done.Describe() : null;
-        string? saved = _worker.RecordingPath is { } path ? $"Zapisano: {System.IO.Path.GetFileName(path)}" : null;
+        string? saved = recordingPath is { } path ? $"Zapisano: {System.IO.Path.GetFileName(path)}" : null;
         StatusText.Text = error
             ?? (summary is null && saved is null
                 ? IdleMessage
@@ -407,5 +612,12 @@ public partial class MainWindow : Window
     {
         _worker.FrameProcessed -= OnFrameProcessed;
         _worker.Dispose();
+        if (_screenWorker is not null)
+        {
+            _screenWorker.FrameProcessed -= OnScreenFrameProcessed;
+            _screenWorker.Dispose();
+        }
+        _overlay?.Close();
+        _overlay = null;
     }
 }

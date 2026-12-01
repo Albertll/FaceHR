@@ -94,6 +94,9 @@ public sealed class MeasurementSession
     private readonly RespirationEstimator _respiration = new();
     private readonly RespirationTracker _breathTracker = new();
     private readonly bool _measureRespiration;
+    private readonly bool _ridgeOnly;
+    private readonly int _ridgeWarmupSteps;
+    private int _ridgeSteps;
 
     private RespirationResult? _latestRespiration;
     private double _lastRespirationTime = double.NegativeInfinity;
@@ -126,16 +129,26 @@ public sealed class MeasurementSession
     /// Śledzenie potrzebuje ok. 10 s od pierwszej estymacji; do tego czasu, i zawsze gdy jest wyłączone,
     /// wynik wyznacza <see cref="PulseTracker"/> (każde okno oceniane osobno).
     /// </param>
+    /// <param name="ridgeOptions">Ustawienia śledzenia tętna; null oznacza domyślne.</param>
+    /// <param name="ridgeOnly">
+    /// Czy wynik ma pochodzić wyłącznie ze śledzenia: zanim zbierze ono ścieżkę, pomiar pozostaje
+    /// w stanie zbierania danych zamiast oceniać pojedyncze okna. Dla źródeł ze słabym sygnałem
+    /// (obraz po kompresji wideo), gdzie pojedyncze okno zbyt łatwo uznać za wiarygodne.
+    /// </param>
     public MeasurementSession(
         PulseEstimatorOptions? estimatorOptions = null,
         PulseTrackerOptions? trackerOptions = null,
         bool measureRespiration = true,
-        bool trackRidge = true)
+        bool trackRidge = true,
+        PulseRidgeOptions? ridgeOptions = null,
+        bool ridgeOnly = false)
     {
         _estimator = new PulseEstimator(estimatorOptions);
         _tracker = new PulseTracker(trackerOptions);
-        _ridge = trackRidge ? new PulseRidgeTracker() : null;
+        _ridge = trackRidge ? new PulseRidgeTracker(ridgeOptions) : null;
         _measureRespiration = measureRespiration;
+        _ridgeOnly = ridgeOnly && trackRidge;
+        _ridgeWarmupSteps = (ridgeOptions ?? new PulseRidgeOptions()).StrengthSteps;
     }
 
     /// <summary>Podsumowanie dotychczasowego pomiaru.</summary>
@@ -179,6 +192,7 @@ public sealed class MeasurementSession
             _ridge?.Reset();
             _ridgeReading = null;
             _ridgeBpm = null;
+            _ridgeSteps = 0;
             _latest = null;
             _latestAccepted = false;
             _respiration.Reset();
@@ -205,6 +219,8 @@ public sealed class MeasurementSession
             if (_ridge is not null)
             {
                 _ridgeReading = _ridge.Update(time, _latest);
+                // Ile estymacji śledzenie już zebrało — do oszacowania, kiedy poda pierwszy odczyt.
+                _ridgeSteps = _latest is null ? 0 : Math.Min(_ridgeSteps + 1, _ridgeWarmupSteps);
                 if (_ridgeReading is { IsConfident: true } confident)
                 {
                     _ridgeBpm = confident.Bpm;
@@ -228,12 +244,13 @@ public sealed class MeasurementSession
 
         // Gdy śledzenie ma już ścieżkę, to ono decyduje o wyniku; wcześniej — ocena pojedynczych okien.
         bool tracked = _ridgeReading is not null;
-        double? bpm = tracked ? _ridgeBpm : _tracker.Bpm;
-        bool accepted = tracked ? _ridgeReading!.IsConfident : _latestAccepted;
+        bool warmingUp = _ridgeOnly && !tracked;
+        double? bpm = tracked ? _ridgeBpm : warmingUp ? null : _tracker.Bpm;
+        bool accepted = tracked ? _ridgeReading!.IsConfident : !warmingUp && _latestAccepted;
 
         MeasurementState state;
         if (sample is null && time - _lastSampleTime > NoFaceDelay) state = MeasurementState.NoFace;
-        else if (_latest is null) state = MeasurementState.Collecting;
+        else if (_latest is null || warmingUp) state = MeasurementState.Collecting;
         else if (accepted && bpm is not null) state = MeasurementState.Measuring;
         else state = MeasurementState.WeakSignal;
 
@@ -247,6 +264,7 @@ public sealed class MeasurementSession
         }
 
         double missing = Math.Max(0, _estimator.Options.MinWindowSeconds - _estimator.BufferedSeconds);
+        if (warmingUp) missing += (_ridgeWarmupSteps - (_latest is null ? 0 : _ridgeSteps)) * EstimateInterval;
         double? spread = null, range = null;
         if (_recentRaw.Count >= 5)
         {

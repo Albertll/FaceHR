@@ -8,6 +8,10 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <!-- Przechwytywanie ekranu woła metody DXGI/D3D11 przez wskaźniki. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Świadomość DPI każdego monitora: ramki na ekranie muszą trafiać co do piksela. -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
   <ItemGroup>

@@ -60,6 +60,35 @@ public static class SessionLog
         return zones;
     }
 
+    /// <summary>
+    /// Wczytuje próbki z pliku „*_screen_samples.csv” (tryb „Ekran”), osobno dla każdej twarzy;
+    /// kluczem jest numer twarzy. Każdą listę można odtworzyć przez <see cref="Replay"/>.
+    /// </summary>
+    public static SortedDictionary<int, List<RgbSample>> ReadFaceSamples(string path)
+    {
+        var faces = new SortedDictionary<int, List<RgbSample>>();
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(stream);
+
+        string? header = reader.ReadLine();
+        if (header is null || !header.StartsWith(FaceSetRecorder.SamplesHeader, StringComparison.Ordinal))
+            throw new InvalidDataException($"Nieoczekiwany nagłówek pliku próbek z ekranu: {header}");
+
+        while (reader.ReadLine() is { } line)
+        {
+            string[] parts = line.Split(',');
+            if (parts.Length < 5 ||
+                !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int face) ||
+                !TryReadColor(parts, 2, out RgbSample sample))
+            {
+                continue;
+            }
+            if (!faces.TryGetValue(face, out List<RgbSample>? list)) faces[face] = list = new List<RgbSample>();
+            list.Add(sample);
+        }
+        return faces;
+    }
+
     private static void CheckHeader(string? header)
     {
         // Nowsze pliki mają dodatkowe kolumny na końcu; kolumny podstawowe się nie zmieniają.

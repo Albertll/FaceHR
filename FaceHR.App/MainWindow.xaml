@@ -67,6 +67,29 @@
                 <TextBlock x:Name="VideoPlaceholder" Text="Kamera wyłączona"
                            Foreground="{StaticResource MutedBrush}" FontSize="16"
                            HorizontalAlignment="Center" VerticalAlignment="Center" />
+
+                <!-- Tryb „Ekran”: zamiast podglądu lista twarzy; ramki i tętno są rysowane na samym ekranie. -->
+                <StackPanel x:Name="FacesPanel" Visibility="Collapsed" Margin="28,24"
+                            HorizontalAlignment="Left" VerticalAlignment="Top">
+                    <TextBlock Text="TWARZE NA EKRANIE" Style="{StaticResource Caption}" />
+                    <TextBlock TextWrapping="Wrap" FontSize="13" Margin="0,6,0,14" MaxWidth="560"
+                               Foreground="{StaticResource MutedBrush}"
+                               Text="Ramki i tętno są rysowane bezpośrednio na ekranie, przy każdej twarzy. To okno można zminimalizować — pomiar trwa do kliknięcia Stop." />
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" MinWidth="90" />
+                            <ColumnDefinition Width="Auto" MinWidth="90" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="FaceNamesText" Grid.Column="0" FontSize="16" LineHeight="26"
+                                   LineStackingStrategy="BlockLineHeight" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock x:Name="FaceBpmText" Grid.Column="1" FontSize="16" LineHeight="26"
+                                   LineStackingStrategy="BlockLineHeight" FontWeight="SemiBold"
+                                   Foreground="{StaticResource AccentBrush}" />
+                        <TextBlock x:Name="FaceStateText" Grid.Column="2" FontSize="16" LineHeight="26"
+                                   LineStackingStrategy="BlockLineHeight" />
+                    </Grid>
+                </StackPanel>
             </Grid>
         </Border>
 
@@ -152,8 +175,9 @@
                         Style="{StaticResource PrimaryButton}" Click="OnStartClicked" />
 
                 <StackPanel DockPanel.Dock="Bottom">
-                    <TextBlock Text="KAMERA" Style="{StaticResource Caption}" Margin="0,0,0,6" />
-                    <ComboBox x:Name="CameraBox" FontSize="14" Padding="8,6" />
+                    <TextBlock Text="ŹRÓDŁO OBRAZU" Style="{StaticResource Caption}" Margin="0,0,0,6" />
+                    <ComboBox x:Name="CameraBox" FontSize="14" Padding="8,6"
+                              ToolTip="Kamera: pomiar tętna jednej osoby siedzącej przed kamerą.&#x0a;Ekran: wykrywa twarze widoczne na wybranym monitorze (rozmowa wideo, film), rysuje wokół nich ramki i dopisuje tętno każdej osoby. Obraz po kompresji wideo niesie słabszy sygnał niż kamera, więc odczyt pojawia się rzadziej." />
                     <CheckBox x:Name="RecordBox" IsChecked="True" Margin="0,12,0,0" FontSize="13"
                               Foreground="#E8EAED" Content="Zapisuj pomiar do pliku"
                               ToolTip="Zapisywane są tylko liczby (kolor skóry, tętno, jakość sygnału), bez obrazu z kamery." />

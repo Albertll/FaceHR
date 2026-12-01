@@ -358,7 +358,7 @@ public sealed class PulsePipeline : IDisposable
     }
 
     /// <summary>Obszar czoła i policzków wewnątrz prostokąta twarzy.</summary>
-    private static Rect SkinRegion(Rect face) => new(
+    public static Rect SkinRegion(Rect face) => new(
         face.X + (int)(face.Width * 0.15),
         face.Y + (int)(face.Height * 0.05),
         (int)(face.Width * 0.70),
